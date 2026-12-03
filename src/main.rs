@@ -15,9 +15,14 @@ use auth::{
     create_offline_account, ely_authenticate, ely_invalidate, ely_validate_or_refresh, AuthError,
 };
 use cloud_auth::{
-    clear_account_avatar as cloud_clear_avatar, cloud_login as supa_login,
+    clear_account_avatar as cloud_clear_avatar, cloud_friends_list as supa_friends_list,
+    cloud_friends_lookup as supa_friends_lookup,
+    cloud_friends_remove as supa_friends_remove,
+    cloud_friends_respond_request as supa_friends_respond,
+    cloud_friends_send_request as supa_friends_send, cloud_login as supa_login,
     cloud_refresh_session as supa_refresh, cloud_register as supa_register,
-    collect_avatar_data_urls, set_account_avatar as cloud_set_avatar,
+    collect_avatar_data_urls, set_account_avatar as cloud_set_avatar, CloudFriendItem,
+    CloudFriendsDto, CloudLookupProfile,
 };
 use config::{
     create_instance_record, instance_dir, instance_mods_dir, load_config, open_in_explorer,
@@ -37,7 +42,7 @@ use minecraft::{
     McVersionEntry,
 };
 use models::{
-    Account, AccountKind, FriendEntry, GameEngine, InstalledMod, JavaInstallation,
+    Account, AccountKind, GameEngine, InstalledMod, JavaInstallation,
     LaunchProgress, LauncherConfig, ModLoader, ThemeSettings,
 };
 use mods::{
@@ -1533,59 +1538,228 @@ async fn import_instance_pack(state: State<'_, AppState>) -> Result<ImportPackDt
 }
 
 // ==========================================
-// Friends & Co-op Play Without VPN / Hamachi
+// Friends (Supabase Cloud Requests) & Co-op Play Without VPN / Hamachi
 // ==========================================
 
-#[tauri::command]
-fn add_friend(
-    state: State<'_, AppState>,
-    nickname: String,
-    note: String,
-    room_code: Option<String>,
-) -> Result<LauncherConfig, String> {
-    let nick = nickname.trim().to_string();
-    if nick.is_empty() {
-        return Err("Введите ник друга.".to_string());
+#[derive(Serialize)]
+struct CloudFriendsStateDto {
+    requires_cloud_auth: bool,
+    cloud_username: Option<String>,
+    friends: Vec<CloudFriendItem>,
+    incoming: Vec<CloudFriendItem>,
+    outgoing: Vec<CloudFriendItem>,
+    message: Option<String>,
+}
+
+fn active_cloud_account_for_friends(cfg: &LauncherConfig) -> Option<Account> {
+    let selected = cfg
+        .selected_account_id
+        .as_ref()
+        .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
+        .or_else(|| cfg.accounts.first());
+    selected
+        .filter(|a| a.kind == AccountKind::SkylineCloud)
+        .cloned()
+}
+
+fn persist_refreshed_account(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    updated: &Account,
+) {
+    if let Ok(mut cfg) = state.config.lock() {
+        if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
+            *slot = updated.clone();
+            let _ = save_config(&cfg);
+        }
     }
-    let mut cfg = state
-        .config
-        .lock()
-        .map_err(|_| "Ошибка блокировки".to_string())?;
-    let entry = FriendEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        nickname: nick,
-        note: note.trim().to_string(),
-        favorite: false,
-        last_room_code: room_code.filter(|s| !s.trim().is_empty()),
-        added_at: chrono::Utc::now().to_rfc3339(),
-    };
-    cfg.friends.push(entry);
-    save_config(&cfg)?;
-    Ok(cfg.clone())
+    let _ = app.emit("account-updated", updated);
+}
+
+fn to_friends_state_dto(username: String, dto: CloudFriendsDto) -> CloudFriendsStateDto {
+    CloudFriendsStateDto {
+        requires_cloud_auth: false,
+        cloud_username: Some(username),
+        friends: dto.friends,
+        incoming: dto.incoming,
+        outgoing: dto.outgoing,
+        message: dto.message,
+    }
 }
 
 #[tauri::command]
-fn remove_friend(state: State<'_, AppState>, friend_id: String) -> Result<LauncherConfig, String> {
-    let mut cfg = state
-        .config
-        .lock()
-        .map_err(|_| "Ошибка блокировки".to_string())?;
-    cfg.friends.retain(|f| f.id != friend_id);
-    save_config(&cfg)?;
-    Ok(cfg.clone())
+async fn cloud_friends_list(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudFriendsStateDto, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+
+    let Some(mut acc) = acc_opt else {
+        return Ok(CloudFriendsStateDto {
+            requires_cloud_auth: true,
+            cloud_username: None,
+            friends: Vec::new(),
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            message: None,
+        });
+    };
+
+    let (dto, refreshed) = supa_friends_list(&client, &data_dir, &mut acc).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(to_friends_state_dto(acc.username, dto))
+}
+
+#[tauri::command]
+async fn cloud_friends_lookup(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    username: String,
+) -> Result<Option<CloudLookupProfile>, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut acc = acc_opt.ok_or_else(|| {
+        "Войдите в аккаунт Skyline Cloud во вкладке «Аккаунты», чтобы искать игроков.".to_string()
+    })?;
+    let (prof, refreshed) = supa_friends_lookup(&client, &data_dir, &mut acc, &username).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(prof)
+}
+
+#[tauri::command]
+async fn cloud_friend_send(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target_username: String,
+    note: String,
+    room_code: Option<String>,
+) -> Result<CloudFriendsStateDto, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut acc = acc_opt.ok_or_else(|| {
+        "Чтобы отправлять заявки в друзья, войдите в аккаунт Skyline Cloud во вкладке «Аккаунты»."
+            .to_string()
+    })?;
+
+    let (dto, refreshed) = supa_friends_send(
+        &client,
+        &data_dir,
+        &mut acc,
+        &target_username,
+        &note,
+        room_code.as_deref(),
+    )
+    .await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(to_friends_state_dto(acc.username, dto))
+}
+
+#[tauri::command]
+async fn cloud_friend_respond(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    friendship_id: String,
+    accept: bool,
+) -> Result<CloudFriendsStateDto, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut acc = acc_opt.ok_or_else(|| {
+        "Войдите в аккаунт Skyline Cloud во вкладке «Аккаунты».".to_string()
+    })?;
+
+    let (dto, refreshed) =
+        supa_friends_respond(&client, &data_dir, &mut acc, &friendship_id, accept).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(to_friends_state_dto(acc.username, dto))
+}
+
+#[tauri::command]
+async fn cloud_friend_remove(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    friendship_id: String,
+) -> Result<CloudFriendsStateDto, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut acc = acc_opt.ok_or_else(|| {
+        "Войдите в аккаунт Skyline Cloud во вкладке «Аккаунты».".to_string()
+    })?;
+
+    let (dto, refreshed) =
+        supa_friends_remove(&client, &data_dir, &mut acc, &friendship_id).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(to_friends_state_dto(acc.username, dto))
 }
 
 #[tauri::command]
 fn toggle_friend_favorite(
     state: State<'_, AppState>,
-    friend_id: String,
+    user_id: String,
 ) -> Result<LauncherConfig, String> {
     let mut cfg = state
         .config
         .lock()
         .map_err(|_| "Ошибка блокировки".to_string())?;
-    if let Some(f) = cfg.friends.iter_mut().find(|f| f.id == friend_id) {
-        f.favorite = !f.favorite;
+    if let Some(pos) = cfg.favorite_friend_ids.iter().position(|x| x == &user_id) {
+        cfg.favorite_friend_ids.remove(pos);
+    } else {
+        cfg.favorite_friend_ids.push(user_id);
     }
     save_config(&cfg)?;
     Ok(cfg.clone())
@@ -1648,7 +1822,7 @@ fn coop_stop_join(state: State<'_, AppState>) -> CoopStateDto {
 
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.3.0")
+        .user_agent("skyline-launcher/0.3.1")
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();
@@ -1710,8 +1884,11 @@ fn main() {
             install_horizon_remote_mod,
             export_instance_pack,
             import_instance_pack,
-            add_friend,
-            remove_friend,
+            cloud_friends_list,
+            cloud_friends_lookup,
+            cloud_friend_send,
+            cloud_friend_respond,
+            cloud_friend_remove,
             toggle_friend_favorite,
             coop_get_state,
             coop_probe_ports,

@@ -180,6 +180,8 @@ pub struct LauncherConfig {
     pub theme: ThemeSettings,
     #[serde(default)]
     pub friends: Vec<FriendEntry>,
+    #[serde(default)]
+    pub favorite_friend_ids: Vec<String>,
 }
 
 impl Default for LauncherConfig {
@@ -198,6 +200,7 @@ impl Default for LauncherConfig {
             reduced_motion: false,
             theme: ThemeSettings::default(),
             friends: Vec::new(),
+            favorite_friend_ids: Vec::new(),
         }
     }
 }

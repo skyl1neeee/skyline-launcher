@@ -5,42 +5,67 @@ import {
   Copy,
   Check,
   Play,
-  Plus,
   Star,
   Trash2,
   PlugZap,
   Radio,
   Search,
   Square,
+  RefreshCw,
+  UserPlus,
+  Clock,
+  X,
+  Cloud,
+  AlertCircle,
 } from "lucide-react";
 import { api } from "../api";
-import type { CoopStateDto, FriendEntry, Instance } from "../types";
+import type {
+  CloudFriendsStateDto,
+  CloudLookupProfile,
+  CoopStateDto,
+  Instance,
+} from "../types";
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
+import { PixelAvatar } from "../components/PixelAvatar";
 
 interface FriendsPageProps {
-  friends: FriendEntry[];
+  cloudFriends: CloudFriendsStateDto;
+  favoriteFriendIds: string[];
   coopState: CoopStateDto;
   activeInstance: Instance | null;
   isLaunching: boolean;
   onCoopChange: (state: CoopStateDto) => void;
-  onAddFriend: (nick: string, note: string, roomCode?: string | null) => Promise<void>;
-  onRemoveFriend: (id: string) => Promise<void>;
-  onToggleFavorite: (id: string) => Promise<void>;
+  onRefreshFriends: () => Promise<void>;
+  onLookupPlayer: (username: string) => Promise<CloudLookupProfile | null>;
+  onSendFriendRequest: (
+    nick: string,
+    note: string,
+    roomCode?: string | null
+  ) => Promise<void>;
+  onRespondFriendRequest: (friendshipId: string, accept: boolean) => Promise<void>;
+  onRemoveFriend: (friendshipId: string) => Promise<void>;
+  onToggleFavorite: (userId: string) => Promise<void>;
   onLaunchToServer: (addr: string) => Promise<void>;
-  onNotify: (msg: string) => void;
+  onGoAccounts: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export function FriendsPage({
-  friends,
+  cloudFriends,
+  favoriteFriendIds,
   coopState,
   activeInstance,
   isLaunching,
   onCoopChange,
-  onAddFriend,
+  onRefreshFriends,
+  onLookupPlayer,
+  onSendFriendRequest,
+  onRespondFriendRequest,
   onRemoveFriend,
   onToggleFavorite,
   onLaunchToServer,
+  onGoAccounts,
   onNotify,
 }: FriendsPageProps) {
   const [hostPort, setHostPort] = useState("25565");
@@ -56,6 +81,15 @@ export function FriendsPage({
   const [friendNick, setFriendNick] = useState("");
   const [friendNote, setFriendNote] = useState("");
   const [friendRoom, setFriendRoom] = useState("");
+  const [sendBusy, setSendBusy] = useState(false);
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [lookupState, setLookupState] = useState<{
+    checkedNick: string;
+    profile: CloudLookupProfile | null;
+  } | null>(null);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -394,121 +428,556 @@ export function FriendsPage({
         </SpotlightCard>
       </div>
 
-      {/* Saved Friends Roster */}
+      {/* Cloud Friends & Friend Requests (Supabase DB) */}
       <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
-          <Users size={18} color="var(--accent)" />
-          <h2 className="font-display" style={{ margin: 0, fontSize: 16 }}>
-            Список друзей ({friends.length})
-          </h2>
-        </div>
-
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            await onAddFriend(friendNick, friendNote, friendRoom || null);
-            setFriendNick("");
-            setFriendNote("");
-            setFriendRoom("");
-          }}
+        <div
           style={{
-            display: "grid",
-            gridTemplateColumns: "180px 1fr 220px auto",
-            gap: 8,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
             marginBottom: 14,
+            flexWrap: "wrap",
           }}
         >
-          <input
-            className="studio-input"
-            value={friendNick}
-            onChange={(e) => setFriendNick(e.target.value)}
-            placeholder="Ник друга"
-          />
-          <input
-            className="studio-input"
-            value={friendNote}
-            onChange={(e) => setFriendNote(e.target.value)}
-            placeholder="Заметка (сервер / сборка)"
-          />
-          <input
-            className="studio-input font-mono"
-            value={friendRoom}
-            onChange={(e) => setFriendRoom(e.target.value)}
-            placeholder="Код комнаты SKY1-... (опц.)"
-          />
-          <MagneticButton type="submit" className="studio-btn studio-btn-jade">
-            <Plus size={14} />
-            Добавить
-          </MagneticButton>
-        </form>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <Users size={18} color="var(--accent)" />
+            <h2 className="font-display" style={{ margin: 0, fontSize: 16 }}>
+              Друзья ({cloudFriends.friends.length})
+            </h2>
+            {!cloudFriends.requires_cloud_auth && cloudFriends.incoming.length > 0 && (
+              <span
+                className="font-mono"
+                style={{
+                  fontSize: 10.5,
+                  padding: "3px 9px",
+                  borderRadius: 999,
+                  background: "rgba(var(--accent-rgb), 0.18)",
+                  color: "var(--accent)",
+                }}
+              >
+                Входящие заявки: {cloudFriends.incoming.length}
+              </span>
+            )}
+            {cloudFriends.cloud_username && (
+              <span
+                className="font-mono"
+                style={{ fontSize: 11, color: "var(--text-secondary)" }}
+              >
+                • Профиль БД: {cloudFriends.cloud_username}
+              </span>
+            )}
+          </div>
 
-        {friends.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--text-secondary)", padding: "8px 2px" }}>
-            Добавьте друзей по нику, чтобы быстро сохранять их коды комнат и заходить в один клик.
+          {!cloudFriends.requires_cloud_auth && (
+            <button
+              className="studio-btn"
+              style={{ padding: "6px 12px", fontSize: 12 }}
+              disabled={refreshBusy}
+              onClick={async () => {
+                setRefreshBusy(true);
+                try {
+                  await onRefreshFriends();
+                } finally {
+                  setRefreshBusy(false);
+                }
+              }}
+            >
+              <RefreshCw size={13} className={refreshBusy ? "spin" : ""} />
+              Обновить
+            </button>
+          )}
+        </div>
+
+        {cloudFriends.requires_cloud_auth ? (
+          <div
+            style={{
+              padding: 16,
+              borderRadius: 16,
+              background: "rgba(var(--accent-rgb), 0.06)",
+              border: "1px solid rgba(var(--accent-rgb), 0.25)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <Cloud size={20} color="var(--accent)" />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 14, color: "#F8FAFC" }}>
+                  Требуется аккаунт Skyline Cloud для добавления друзей
+                </div>
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                  Перед отправкой запроса лаунчер проверяет наличие ника в удалённой базе данных
+                  Supabase и отправляет другу заявку на подтверждение.
+                </div>
+              </div>
+            </div>
+            <MagneticButton className="studio-btn studio-btn-jade" onClick={onGoAccounts}>
+              <Cloud size={14} />
+              Войти / Регистрация
+            </MagneticButton>
           </div>
         ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))", gap: 10 }}>
-            {[...friends]
-              .sort((a, b) => Number(b.favorite) - Number(a.favorite))
-              .map((f) => (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {/* Search & Send Friend Request Form */}
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setRequestError(null);
+                const nick = friendNick.trim();
+                if (!nick) {
+                  setRequestError("Введите никнейм игрока из базы данных.");
+                  return;
+                }
+                setSendBusy(true);
+                try {
+                  await onSendFriendRequest(nick, friendNote, friendRoom || null);
+                  setFriendNick("");
+                  setFriendNote("");
+                  setFriendRoom("");
+                  setLookupState(null);
+                } catch (err) {
+                  const msg = String(err);
+                  setRequestError(msg);
+                  onNotify(msg, true);
+                } finally {
+                  setSendBusy(false);
+                }
+              }}
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "175px 1fr 180px auto auto",
+                  gap: 8,
+                }}
+              >
+                <input
+                  className="studio-input"
+                  value={friendNick}
+                  onChange={(e) => {
+                    setFriendNick(e.target.value);
+                    setRequestError(null);
+                    if (lookupState && e.target.value.trim() !== lookupState.checkedNick) {
+                      setLookupState(null);
+                    }
+                  }}
+                  placeholder="Ник игрока в БД"
+                />
+                <input
+                  className="studio-input"
+                  value={friendNote}
+                  onChange={(e) => setFriendNote(e.target.value)}
+                  placeholder="Заметка (сервер / сборка)"
+                />
+                <input
+                  className="studio-input font-mono"
+                  value={friendRoom}
+                  onChange={(e) => setFriendRoom(e.target.value)}
+                  placeholder="Код SKY1-... (опц.)"
+                />
+                <button
+                  type="button"
+                  className="studio-btn"
+                  disabled={lookupBusy || !friendNick.trim()}
+                  onClick={async () => {
+                    const nick = friendNick.trim();
+                    if (!nick) return;
+                    setRequestError(null);
+                    setLookupBusy(true);
+                    try {
+                      const prof = await onLookupPlayer(nick);
+                      setLookupState({ checkedNick: nick, profile: prof });
+                    } catch (err) {
+                      setRequestError(String(err));
+                    } finally {
+                      setLookupBusy(false);
+                    }
+                  }}
+                  title="Проверить наличие ника в базе данных"
+                >
+                  <Search size={14} />
+                  {lookupBusy ? "Поиск..." : "Проверить"}
+                </button>
+                <MagneticButton
+                  type="submit"
+                  className="studio-btn studio-btn-jade"
+                  disabled={sendBusy}
+                >
+                  <UserPlus size={14} />
+                  {sendBusy ? "Отправка..." : "Отправить запрос"}
+                </MagneticButton>
+              </div>
+
+              {lookupState && (
                 <div
-                  key={f.id}
                   style={{
-                    padding: "12px 14px",
-                    borderRadius: 14,
-                    background: "rgba(5, 8, 14, 0.55)",
-                    border: f.favorite
-                      ? "1px solid rgba(251, 191, 36, 0.4)"
-                      : "1px solid rgba(255,255,255,0.08)",
+                    padding: "9px 12px",
+                    borderRadius: 12,
                     display: "flex",
-                    justifyContent: "space-between",
                     alignItems: "center",
+                    gap: 10,
+                    fontSize: 12.5,
+                    background: lookupState.profile
+                      ? "rgba(var(--accent-rgb), 0.1)"
+                      : "rgba(244, 63, 94, 0.1)",
+                    border: lookupState.profile
+                      ? "1px solid rgba(var(--accent-rgb), 0.3)"
+                      : "1px solid rgba(244, 63, 94, 0.3)",
+                    color: lookupState.profile ? "#D9F99D" : "#FDA4AF",
+                  }}
+                >
+                  {lookupState.profile ? (
+                    <>
+                      <PixelAvatar
+                        username={lookupState.profile.username}
+                        kind="SkylineCloud"
+                        size={28}
+                        avatarSrc={lookupState.profile.avatar_url}
+                      />
+                      <span>
+                        Игрок <strong>{lookupState.profile.username}</strong> найден в базе данных —
+                        можно отправить заявку в друзья.
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircle size={15} />
+                      <span>
+                        Игрок <strong>{lookupState.checkedNick}</strong> не найден в базе данных
+                        Skyline Cloud.
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {requestError && (
+                <div
+                  style={{
+                    padding: "9px 12px",
+                    borderRadius: 12,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12.5,
+                    background: "rgba(244, 63, 94, 0.12)",
+                    border: "1px solid rgba(244, 63, 94, 0.35)",
+                    color: "#FDA4AF",
+                  }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                  <span>{requestError}</span>
+                </div>
+              )}
+            </form>
+
+            {/* Incoming Requests */}
+            {cloudFriends.incoming.length > 0 && (
+              <div>
+                <div
+                  className="font-mono"
+                  style={{
+                    fontSize: 10.5,
+                    letterSpacing: "0.1em",
+                    color: "var(--accent)",
+                    marginBottom: 8,
+                  }}
+                >
+                  ВХОДЯЩИЕ ЗАЯВКИ ({cloudFriends.incoming.length})
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))",
                     gap: 10,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: 14, color: "#F8FAFC" }}>
-                      {f.nickname}
+                  {cloudFriends.incoming.map((req) => (
+                    <div
+                      key={req.friendship_id}
+                      style={{
+                        padding: "11px 14px",
+                        borderRadius: 14,
+                        background: "rgba(var(--accent-rgb), 0.08)",
+                        border: "1px solid rgba(var(--accent-rgb), 0.35)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <PixelAvatar
+                          username={req.username}
+                          kind="SkylineCloud"
+                          size={38}
+                          avatarSrc={req.avatar_url}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 13.5, color: "#F8FAFC" }}>
+                            {req.username}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {req.note || "Хочет добавить вас в друзья"}
+                          </div>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="studio-btn studio-btn-jade"
+                          style={{ padding: "6px 10px", fontSize: 12 }}
+                          disabled={actionBusyId === req.friendship_id}
+                          onClick={async () => {
+                            setActionBusyId(req.friendship_id);
+                            try {
+                              await onRespondFriendRequest(req.friendship_id, true);
+                            } catch (e) {
+                              onNotify(String(e), true);
+                            } finally {
+                              setActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <Check size={13} />
+                          Принять
+                        </button>
+                        <button
+                          className="studio-btn studio-btn-danger"
+                          style={{ padding: "6px 9px" }}
+                          disabled={actionBusyId === req.friendship_id}
+                          onClick={async () => {
+                            setActionBusyId(req.friendship_id);
+                            try {
+                              await onRespondFriendRequest(req.friendship_id, false);
+                            } catch (e) {
+                              onNotify(String(e), true);
+                            } finally {
+                              setActionBusyId(null);
+                            }
+                          }}
+                          title="Отклонить"
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                      {f.note || "Друг Skyline"}
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: 5 }}>
-                    {f.last_room_code && (
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Outgoing Requests */}
+            {cloudFriends.outgoing.length > 0 && (
+              <div>
+                <div
+                  className="font-mono"
+                  style={{
+                    fontSize: 10.5,
+                    letterSpacing: "0.1em",
+                    color: "var(--text-muted)",
+                    marginBottom: 8,
+                  }}
+                >
+                  ОТПРАВЛЕННЫЕ ЗАЯВКИ ({cloudFriends.outgoing.length})
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  {cloudFriends.outgoing.map((req) => (
+                    <div
+                      key={req.friendship_id}
+                      style={{
+                        padding: "11px 14px",
+                        borderRadius: 14,
+                        background: "rgba(5, 8, 14, 0.52)",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <PixelAvatar
+                          username={req.username}
+                          kind="SkylineCloud"
+                          size={36}
+                          avatarSrc={req.avatar_url}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 13.5, color: "#F8FAFC" }}>
+                            {req.username}
+                          </div>
+                          <div
+                            className="font-mono"
+                            style={{
+                              fontSize: 10.5,
+                              color: "#FBBF24",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <Clock size={11} /> Ожидает подтверждения
+                          </div>
+                        </div>
+                      </div>
                       <button
-                        className="studio-btn studio-btn-cobalt"
-                        style={{ padding: "6px 10px", fontSize: 11.5 }}
-                        onClick={() => {
-                          setJoinCode(f.last_room_code || "");
-                          handleJoin(f.last_room_code || "");
+                        className="studio-btn"
+                        style={{ padding: "5px 10px", fontSize: 11.5 }}
+                        disabled={actionBusyId === req.friendship_id}
+                        onClick={async () => {
+                          setActionBusyId(req.friendship_id);
+                          try {
+                            await onRemoveFriend(req.friendship_id);
+                          } catch (e) {
+                            onNotify(String(e), true);
+                          } finally {
+                            setActionBusyId(null);
+                          }
                         }}
                       >
-                        Войти
+                        Отменить
                       </button>
-                    )}
-                    <button
-                      className="studio-btn"
-                      style={{ padding: "6px 8px" }}
-                      onClick={() => onToggleFavorite(f.id)}
-                      title="Избранный друг"
-                    >
-                      <Star
-                        size={13}
-                        color={f.favorite ? "#FBBF24" : "#94A3B8"}
-                        fill={f.favorite ? "#FBBF24" : "none"}
-                      />
-                    </button>
-                    <button
-                      className="studio-btn studio-btn-danger"
-                      style={{ padding: "6px 8px" }}
-                      onClick={() => onRemoveFriend(f.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              </div>
+            )}
+
+            {/* Accepted Friends Roster */}
+            <div>
+              <div
+                className="font-mono"
+                style={{
+                  fontSize: 10.5,
+                  letterSpacing: "0.1em",
+                  color: "var(--text-muted)",
+                  marginBottom: 8,
+                }}
+              >
+                ПОДТВЕРЖДЁННЫЕ ДРУЗЬЯ ({cloudFriends.friends.length})
+              </div>
+              {cloudFriends.friends.length === 0 ? (
+                <div style={{ fontSize: 13, color: "var(--text-secondary)", padding: "6px 2px" }}>
+                  Пока нет подтверждённых друзей. Введите ник игрока из базы Skyline Cloud выше и
+                  отправьте заявку в друзья.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  {[...cloudFriends.friends]
+                    .sort(
+                      (a, b) =>
+                        Number(favoriteFriendIds.includes(b.user_id)) -
+                        Number(favoriteFriendIds.includes(a.user_id))
+                    )
+                    .map((f) => {
+                      const fav = favoriteFriendIds.includes(f.user_id);
+                      return (
+                        <div
+                          key={f.friendship_id}
+                          style={{
+                            padding: "12px 14px",
+                            borderRadius: 14,
+                            background: "rgba(5, 8, 14, 0.55)",
+                            border: fav
+                              ? "1px solid rgba(251, 191, 36, 0.4)"
+                              : "1px solid rgba(255,255,255,0.08)",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                            <PixelAvatar
+                              username={f.username}
+                              kind="SkylineCloud"
+                              size={40}
+                              avatarSrc={f.avatar_url}
+                            />
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: 14, color: "#F8FAFC" }}>
+                                {f.username}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                {f.note || "Друг Skyline Cloud"}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 5 }}>
+                            {f.room_code && (
+                              <button
+                                className="studio-btn studio-btn-cobalt"
+                                style={{ padding: "6px 10px", fontSize: 11.5 }}
+                                onClick={() => {
+                                  setJoinCode(f.room_code || "");
+                                  handleJoin(f.room_code || "");
+                                }}
+                              >
+                                Войти
+                              </button>
+                            )}
+                            <button
+                              className="studio-btn"
+                              style={{ padding: "6px 8px" }}
+                              onClick={() => onToggleFavorite(f.user_id)}
+                              title="Избранный друг"
+                            >
+                              <Star
+                                size={13}
+                                color={fav ? "#FBBF24" : "#94A3B8"}
+                                fill={fav ? "#FBBF24" : "none"}
+                              />
+                            </button>
+                            <button
+                              className="studio-btn studio-btn-danger"
+                              style={{ padding: "6px 8px" }}
+                              disabled={actionBusyId === f.friendship_id}
+                              onClick={async () => {
+                                setActionBusyId(f.friendship_id);
+                                try {
+                                  await onRemoveFriend(f.friendship_id);
+                                } catch (e) {
+                                  onNotify(String(e), true);
+                                } finally {
+                                  setActionBusyId(null);
+                                }
+                              }}
+                              title="Удалить из друзей"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </SpotlightCard>

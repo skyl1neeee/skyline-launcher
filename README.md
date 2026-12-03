@@ -6,7 +6,7 @@
 
 **Нативный игровой лаунчер для Minecraft с двойным движком (Java Edition + Rust Horizon), встроенным P2P-кооперативом без Radmin/Hamachi, облачными аккаунтами Supabase и кислотно-лаймовым интерфейсом.**
 
-[![Release v0.3.0](https://img.shields.io/badge/Release-v0.3.0-A3FF12?style=for-the-badge&labelColor=121824)](https://sourcecraft.dev/leha-kulakov-10/skyline-launcher/releases)
+[![Release v0.3.1](https://img.shields.io/badge/Release-v0.3.1-A3FF12?style=for-the-badge&labelColor=121824)](https://sourcecraft.dev/leha-kulakov-10/skyline-launcher/releases)
 ![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-A3FF12?style=for-the-badge&logo=windows&logoColor=0A0E16&labelColor=121824)
 ![Core](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-A3FF12?style=for-the-badge&logo=rust&logoColor=0A0E16&labelColor=121824)
 ![Frontend](https://img.shields.io/badge/UI-React%20%2B%20TypeScript-38BDF8?style=for-the-badge&logo=react&logoColor=0A0E16&labelColor=121824)
@@ -33,10 +33,15 @@
 </td>
 </tr>
 <tr>
-<td align="center" colspan="2">
-  <img src="docs/preview-installer.png" alt="Установщик Skyline Launcher Setup" width="560" />
+<td align="center" width="50%">
+  <img src="docs/preview-friends.png" alt="Друзья и P2P-кооператив Skyline Launcher" />
   <br />
-  <sub><b>Нативный установщик для Windows:</b> сжатый пакет (~16.2 МБ) с ярлыками и деинсталляцией</sub>
+  <sub><b>Друзья и P2P:</b> заявки в друзья через Supabase БД и комнаты без Radmin/Hamachi</sub>
+</td>
+<td align="center" width="50%">
+  <img src="docs/preview-installer.png" alt="Установщик Skyline Launcher Setup" width="440" />
+  <br />
+  <sub><b>Нативный установщик для Windows:</b> сжатый пакет (~16.3 МБ) с ярлыками и деинсталляцией</sub>
 </td>
 </tr>
 </table>
@@ -56,7 +61,8 @@
 </td>
 <td width="50%" valign="top">
 
-### 🌐 Игра с друзьями без Radmin и Hamachi
+### 🌐 Друзья через БД и игра без Radmin и Hamachi
+* **Заявки в друзья по базе данных Supabase** — поиск игроков с проверкой существования ника в БД (`launcher_profiles`), отправка, принятие и отклонение заявок.
 * **Встроенный P2P-туннель (`iroh` QUIC NAT-traversal + `igd-next` UPnP)** прямо во вкладке **«Друзья»**.
 * Хост выбирает порт локального сервера (`Открыть для сети`) и получает короткий **код комнаты** или прямой адрес при пробросе UPnP.
 * Гости подключаются по коду комнаты — лаунчер поднимает локальный прокси и умеет сразу запускать игру с автовходом в мир (`QuickPlay` / `--server`).
@@ -88,7 +94,7 @@
 ## ⬇️ Установка (Windows 10 / 11 x64)
 
 1. Перейдите в раздел **[Releases](https://sourcecraft.dev/leha-kulakov-10/skyline-launcher/releases)** этого репозитория.
-2. Скачайте **`SkylineLauncher-Setup-0.3.0.exe`**.
+2. Скачайте **`SkylineLauncher-Setup-0.3.1.exe`**.
 3. Запустите установщик, выберите папку (по умолчанию `%LOCALAPPDATA%\Programs\Skyline Launcher`) и отметьте создание ярлыков на Рабочем столе и в меню «Пуск».
 4. Удалить программу в любой момент можно штатно через **Параметры Windows → Установленные приложения** («Skyline Launcher»).
 
@@ -146,7 +152,7 @@ npm --prefix ui run build
 ### 2. Сборка установщика `.exe`
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
-# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.3.0.exe
+# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.3.1.exe
 ```
 
 ### 3. Юнит-тесты
@@ -158,5 +164,5 @@ cargo test
 ---
 
 <div align="center">
-  <sub>Skyline Launcher v0.3.0 • Rust + Tauri v2 + React + Supabase + Iroh P2P</sub>
+  <sub>Skyline Launcher v0.3.1 • Rust + Tauri v2 + React + Supabase + Iroh P2P</sub>
 </div>

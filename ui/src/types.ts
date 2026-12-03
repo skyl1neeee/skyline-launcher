@@ -175,6 +175,35 @@ export interface LauncherConfig {
   reduced_motion: boolean;
   theme: ThemeSettings;
   friends: FriendEntry[];
+  favorite_friend_ids?: string[];
+}
+
+export interface CloudFriendItem {
+  friendship_id: string;
+  user_id: string;
+  username: string;
+  mc_uuid: string;
+  avatar_url: string | null;
+  note: string;
+  room_code: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CloudFriendsStateDto {
+  requires_cloud_auth: boolean;
+  cloud_username: string | null;
+  friends: CloudFriendItem[];
+  incoming: CloudFriendItem[];
+  outgoing: CloudFriendItem[];
+  message: string | null;
+}
+
+export interface CloudLookupProfile {
+  id: string;
+  username: string;
+  mc_uuid: string;
+  avatar_url: string | null;
 }
 
 export interface JavaInstallation {

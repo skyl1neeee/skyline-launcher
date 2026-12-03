@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import type {
   Account,
+  CloudFriendsStateDto,
   CoopStateDto,
   GameEngine,
   HorizonBuildInfo,
@@ -159,6 +160,14 @@ export function App() {
     },
   });
   const [avatarDataUrls, setAvatarDataUrls] = useState<Record<string, string>>({});
+  const [cloudFriends, setCloudFriends] = useState<CloudFriendsStateDto>({
+    requires_cloud_auth: true,
+    cloud_username: null,
+    friends: [],
+    incoming: [],
+    outgoing: [],
+    message: null,
+  });
   const [installedMods, setInstalledMods] = useState<InstalledMod[]>([]);
 
   const [activeTab, setActiveTab] = useState<NavTab>("home");
@@ -312,6 +321,37 @@ export function App() {
       .then(setInstalledMods)
       .catch(() => setInstalledMods([]));
   }, [activeInstance?.id]);
+
+  const refreshCloudFriends = useCallback(async () => {
+    if (!activeAccount || activeAccount.kind !== "SkylineCloud") {
+      setCloudFriends({
+        requires_cloud_auth: true,
+        cloud_username: null,
+        friends: [],
+        incoming: [],
+        outgoing: [],
+        message: null,
+      });
+      return;
+    }
+    try {
+      const next = await api.cloudFriendsList();
+      setCloudFriends(next);
+    } catch {
+      // Keep current snapshot on transient offline error
+    }
+  }, [activeAccount?.id, activeAccount?.kind]);
+
+  useEffect(() => {
+    refreshCloudFriends();
+    if (!activeAccount || activeAccount.kind !== "SkylineCloud") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      refreshCloudFriends();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshCloudFriends, activeAccount?.id, activeAccount?.kind, activeTab]);
 
   const handleThemeChange = (nextTheme: ThemeSettings) => {
     setConfig((prev) => (prev ? { ...prev, theme: nextTheme } : prev));
@@ -597,7 +637,10 @@ export function App() {
             activeAccount={activeAccount}
             avatarDataUrls={avatarDataUrls}
             modsCount={installedMods.filter((m) => m.enabled).length}
-            friendsOnlineCount={coopState.host.active ? coopState.host.active_peers : 0}
+            friendsOnlineCount={
+              (coopState.host.active ? coopState.host.active_peers : 0) +
+              cloudFriends.incoming.length
+            }
             isLaunching={isLaunching}
           />
 
@@ -711,29 +754,41 @@ export function App() {
 
                   {activeTab === "friends" && (
                     <FriendsPage
-                      friends={config.friends || []}
+                      cloudFriends={cloudFriends}
+                      favoriteFriendIds={config.favorite_friend_ids || []}
                       coopState={coopState}
                       activeInstance={activeInstance}
                       isLaunching={isLaunching}
                       onCoopChange={setCoopState}
-                      onAddFriend={async (nick, note, code) => {
-                        try {
-                          setConfig(await api.addFriend(nick, note, code));
-                          showToast(`Друг «${nick}» добавлен`);
-                        } catch (e) {
-                          showToast(String(e), true);
-                        }
+                      onRefreshFriends={refreshCloudFriends}
+                      onLookupPlayer={async (username) => {
+                        return await api.cloudFriendsLookup(username);
                       }}
-                      onRemoveFriend={async (id) => {
-                        setConfig(await api.removeFriend(id));
+                      onSendFriendRequest={async (nick, note, code) => {
+                        const res = await api.cloudFriendSend(nick, note, code);
+                        setCloudFriends(res);
+                        showToast(res.message || `Запрос дружбы отправлен игроку «${nick}»`);
                       }}
-                      onToggleFavorite={async (id) => {
-                        setConfig(await api.toggleFriendFavorite(id));
+                      onRespondFriendRequest={async (friendshipId, accept) => {
+                        const res = await api.cloudFriendRespond(friendshipId, accept);
+                        setCloudFriends(res);
+                        showToast(
+                          res.message || (accept ? "Заявка принята!" : "Заявка отклонена")
+                        );
+                      }}
+                      onRemoveFriend={async (friendshipId) => {
+                        const res = await api.cloudFriendRemove(friendshipId);
+                        setCloudFriends(res);
+                        showToast(res.message || "Удалено");
+                      }}
+                      onToggleFavorite={async (userId) => {
+                        setConfig(await api.toggleFriendFavorite(userId));
                       }}
                       onLaunchToServer={async (addr) => {
                         await handleLaunch(undefined, addr);
                       }}
-                      onNotify={(m) => showToast(m)}
+                      onGoAccounts={() => setActiveTab("accounts")}
+                      onNotify={(m, isErr) => showToast(m, Boolean(isErr))}
                     />
                   )}
 

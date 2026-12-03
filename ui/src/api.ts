@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountsMutationDto,
+  CloudFriendsStateDto,
+  CloudLookupProfile,
   CoopHostStatus,
   CoopJoinStatus,
   CoopStateDto,
@@ -173,13 +175,22 @@ export const api = {
     invoke<ExportPackDto>("export_instance_pack", { instanceId, includeWorlds }),
   importInstancePack: () => invoke<ImportPackDto>("import_instance_pack"),
 
-  // Friends & P2P Co-op without VPN/Hamachi
-  addFriend: (nickname: string, note: string, roomCode?: string | null) =>
-    invoke<LauncherConfig>("add_friend", { nickname, note, roomCode: roomCode ?? null }),
-  removeFriend: (friendId: string) =>
-    invoke<LauncherConfig>("remove_friend", { friendId }),
-  toggleFriendFavorite: (friendId: string) =>
-    invoke<LauncherConfig>("toggle_friend_favorite", { friendId }),
+  // Friends (Supabase Cloud Requests) & P2P Co-op without VPN/Hamachi
+  cloudFriendsList: () => invoke<CloudFriendsStateDto>("cloud_friends_list"),
+  cloudFriendsLookup: (username: string) =>
+    invoke<CloudLookupProfile | null>("cloud_friends_lookup", { username }),
+  cloudFriendSend: (targetUsername: string, note: string, roomCode?: string | null) =>
+    invoke<CloudFriendsStateDto>("cloud_friend_send", {
+      targetUsername,
+      note,
+      roomCode: roomCode ?? null,
+    }),
+  cloudFriendRespond: (friendshipId: string, accept: boolean) =>
+    invoke<CloudFriendsStateDto>("cloud_friend_respond", { friendshipId, accept }),
+  cloudFriendRemove: (friendshipId: string) =>
+    invoke<CloudFriendsStateDto>("cloud_friend_remove", { friendshipId }),
+  toggleFriendFavorite: (userId: string) =>
+    invoke<LauncherConfig>("toggle_friend_favorite", { userId }),
   coopGetState: () => invoke<CoopStateDto>("coop_get_state"),
   coopProbePorts: () => invoke<number[]>("coop_probe_ports"),
   coopStartHost: (localPort: number, roomName: string, tryUpnp: boolean) =>

@@ -514,6 +514,240 @@ pub async fn clear_account_avatar(
     Ok(())
 }
 
+// ==========================================
+// Friends & Friend Requests (Supabase Cloud)
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudFriendItem {
+    pub friendship_id: String,
+    pub user_id: String,
+    pub username: String,
+    pub mc_uuid: String,
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    pub room_code: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudFriendsDto {
+    #[serde(default)]
+    pub friends: Vec<CloudFriendItem>,
+    #[serde(default)]
+    pub incoming: Vec<CloudFriendItem>,
+    #[serde(default)]
+    pub outgoing: Vec<CloudFriendItem>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudLookupProfile {
+    pub id: String,
+    pub username: String,
+    pub mc_uuid: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FriendsApiResponse {
+    ok: bool,
+    error: Option<String>,
+    message: Option<String>,
+    #[serde(default)]
+    friends: Vec<CloudFriendItem>,
+    #[serde(default)]
+    incoming: Vec<CloudFriendItem>,
+    #[serde(default)]
+    outgoing: Vec<CloudFriendItem>,
+}
+
+#[derive(Deserialize)]
+struct LookupApiResponse {
+    ok: bool,
+    error: Option<String>,
+    #[serde(default)]
+    exists: bool,
+    profile: Option<CloudLookupProfile>,
+}
+
+async fn post_friends_raw(
+    client: &Client,
+    jwt: &str,
+    payload: &serde_json::Value,
+) -> Result<Result<(u16, String), u16>, String> {
+    let url = format!("{SUPABASE_URL}/functions/v1/friends-api");
+    let res = client
+        .post(url)
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к серверу друзей: {e}"))?;
+
+    let status = res.status().as_u16();
+    if status == 401 {
+        return Ok(Err(status));
+    }
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения ответа сервера: {e}"))?;
+    Ok(Ok((status, text)))
+}
+
+async fn call_friends_endpoint(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    payload: serde_json::Value,
+) -> Result<(u16, String, bool), String> {
+    if account.kind != AccountKind::SkylineCloud {
+        return Err("Добавление друзей доступно после входа в аккаунт Skyline Cloud.".to_string());
+    }
+
+    let jwt = account.access_token.clone().unwrap_or_default();
+    match post_friends_raw(client, &jwt, &payload).await? {
+        Ok((st, text)) => Ok((st, text, false)),
+        Err(_) => {
+            let refreshed = cloud_refresh_session(client, data_dir, account).await?;
+            *account = refreshed;
+            let new_jwt = account.access_token.clone().unwrap_or_default();
+            match post_friends_raw(client, &new_jwt, &payload).await? {
+                Ok((st, text)) => Ok((st, text, true)),
+                Err(code) => Err(format!(
+                    "Сессия Skyline Cloud истекла (HTTP {code}). Войдите в аккаунт повторно."
+                )),
+            }
+        }
+    }
+}
+
+fn parse_friends_response(status: u16, text: &str) -> Result<CloudFriendsDto, String> {
+    let parsed: FriendsApiResponse = serde_json::from_str(text)
+        .map_err(|e| format!("Некорректный ответ сервера друзей ({status}): {e}"))?;
+    if !parsed.ok || !(200..300).contains(&status) {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| format!("Ошибка сервиса друзей (HTTP {status}).")));
+    }
+    Ok(CloudFriendsDto {
+        friends: parsed.friends,
+        incoming: parsed.incoming,
+        outgoing: parsed.outgoing,
+        message: parsed.message,
+    })
+}
+
+pub async fn cloud_friends_list(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+) -> Result<(CloudFriendsDto, bool), String> {
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({ "action": "list" }),
+    )
+    .await?;
+    Ok((parse_friends_response(st, &text)?, refreshed))
+}
+
+pub async fn cloud_friends_lookup(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    username: &str,
+) -> Result<(Option<CloudLookupProfile>, bool), String> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Ok((None, false));
+    }
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({ "action": "lookup", "username": trimmed }),
+    )
+    .await?;
+    let parsed: LookupApiResponse = serde_json::from_str(&text)
+        .map_err(|e| format!("Некорректный ответ поиска ({st}): {e}"))?;
+    if !parsed.ok || !(200..300).contains(&st) {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| format!("Ошибка поиска игрока (HTTP {st}).")));
+    }
+    Ok((if parsed.exists { parsed.profile } else { None }, refreshed))
+}
+
+pub async fn cloud_friends_send_request(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    target_username: &str,
+    note: &str,
+    room_code: Option<&str>,
+) -> Result<(CloudFriendsDto, bool), String> {
+    let clean_name = validate_cloud_username(target_username)?;
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({
+            "action": "send",
+            "target_username": clean_name,
+            "note": note.trim(),
+            "room_code": room_code.map(str::trim).filter(|s| !s.is_empty()),
+        }),
+    )
+    .await?;
+    Ok((parse_friends_response(st, &text)?, refreshed))
+}
+
+pub async fn cloud_friends_respond_request(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    friendship_id: &str,
+    accept: bool,
+) -> Result<(CloudFriendsDto, bool), String> {
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({
+            "action": "respond",
+            "friendship_id": friendship_id,
+            "accept": accept,
+        }),
+    )
+    .await?;
+    Ok((parse_friends_response(st, &text)?, refreshed))
+}
+
+pub async fn cloud_friends_remove(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    friendship_id: &str,
+) -> Result<(CloudFriendsDto, bool), String> {
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({
+            "action": "remove",
+            "friendship_id": friendship_id,
+        }),
+    )
+    .await?;
+    Ok((parse_friends_response(st, &text)?, refreshed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +794,24 @@ mod tests {
             .get("acc-1")
             .is_some_and(|v| v.starts_with("data:image/png;base64,")));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn friends_response_parses_missing_and_valid_cases() {
+        let err = parse_friends_response(
+            404,
+            r#"{"ok":false,"error":"Игрок не найден в базе данных"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("не найден"));
+
+        let ok = parse_friends_response(
+            200,
+            r#"{"ok":true,"message":"Запрос отправлен","friends":[],"incoming":[],"outgoing":[{"friendship_id":"f1","user_id":"u2","username":"Alex99","mc_uuid":"00000000000000000000000000000000","avatar_url":null,"note":"coop","room_code":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.outgoing.len(), 1);
+        assert_eq!(ok.outgoing[0].username, "Alex99");
+        assert_eq!(ok.message.as_deref(), Some("Запрос отправлен"));
     }
 }
