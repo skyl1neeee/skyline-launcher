@@ -502,13 +502,90 @@ async fn prepare_horizon_resources_if_needed(
         return Ok(());
     }
 
+    // Ensure pinned Mojang manifest matches research-lock.json (Mojang sometimes republishes 26.3.json)
+    let lock_val: Option<serde_json::Value> = std::fs::read_to_string(horizon_root.join("research-lock.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let required_java: u32 = lock_val
+        .as_ref()
+        .and_then(|v| v.pointer("/minecraft/java_major").and_then(|x| x.as_u64()))
+        .map(|n| n as u32)
+        .unwrap_or(25);
+
+    if let Some(pinned_sha1) = lock_val
+        .as_ref()
+        .and_then(|v| v.pointer("/minecraft/manifest_sha1").and_then(|x| x.as_str()))
+    {
+        let mut accepted: Vec<String> = vec![pinned_sha1.to_lowercase()];
+        if let Some(arr) = lock_val
+            .as_ref()
+            .and_then(|v| v.pointer("/minecraft/accepted_manifest_sha1").and_then(|x| x.as_array()))
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    accepted.push(s.to_lowercase());
+                }
+            }
+        }
+
+        let sha1_hex = |path: &Path| -> Option<String> {
+            let bytes = std::fs::read(path).ok()?;
+            Some(hex::encode(Sha1::digest(&bytes)))
+        };
+
+        let ver_json = data_dir
+            .join("versions")
+            .join(mc_version)
+            .join(format!("{mc_version}.json"));
+        let local_manifest = horizon_root
+            .join(".local")
+            .join("minecraft")
+            .join(mc_version)
+            .join("manifest.json");
+
+        let ver_ok = sha1_hex(&ver_json).is_some_and(|h| accepted.contains(&h));
+        let local_ok = sha1_hex(&local_manifest).is_some_and(|h| accepted.contains(&h));
+
+        if !ver_ok && !local_ok {
+            emit(format!("Загрузка pinned-манифеста Minecraft {mc_version} для Horizon..."));
+            let pinned_url = format!(
+                "https://piston-meta.mojang.com/v1/packages/{pinned_sha1}/{mc_version}.json"
+            );
+            if let Ok(resp) = client.get(&pinned_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if hex::encode(Sha1::digest(&bytes)) == pinned_sha1.to_lowercase() {
+                            if let Some(p) = local_manifest.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            let _ = std::fs::write(&local_manifest, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Ensure expected layout for --minecraft-dir: <mc_dir>/versions/<ver>/<ver>.jar & <ver>.json
     let _ = client_jar;
-    let javas = discover_java_installations(data_dir);
-    let java_bin_dir = javas
+    let mut javas = discover_java_installations(data_dir);
+    if !javas.iter().any(|j| j.major_version >= required_java) {
+        emit(format!("Установка Java {required_java} (Adoptium JRE)..."));
+        let downloaded = crate::java::download_adoptium_jre(client, data_dir, required_java).await?;
+        javas.push(downloaded);
+    }
+    let best_java = javas
         .iter()
-        .max_by_key(|j| j.major_version)
+        .filter(|j| j.major_version >= required_java)
+        .min_by_key(|j| j.major_version)
+        .or_else(|| javas.iter().max_by_key(|j| j.major_version))
+        .cloned();
+    let java_bin_dir = best_java
+        .as_ref()
         .and_then(|j| j.path.parent().map(|p| p.to_path_buf()));
+    let java_home_dir = java_bin_dir
+        .as_ref()
+        .and_then(|b| b.parent().map(|p| p.to_path_buf()));
 
     let prep = prepare_exe.clone();
     let root = horizon_root.to_path_buf();
@@ -533,38 +610,78 @@ async fn prepare_horizon_resources_if_needed(
             let cur_path = std::env::var("PATH").unwrap_or_default();
             cmd.env("PATH", format!("{};{}", bin_dir.display(), cur_path));
         }
+        if let Some(home_dir) = java_home_dir {
+            cmd.env("JAVA_HOME", home_dir);
+        }
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить horizon-prepare: {e}"))?;
-        if let Some(out) = child.stdout.take() {
-            if let Some(ref t) = tx_clone {
-                let t2 = t.clone();
-                std::thread::spawn(move || {
-                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                        let _ = t2.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
+        let recent_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let out_handle = child.stdout.take().map(|out| {
+            let t2 = tx_clone.clone();
+            let rec = recent_lines.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(ref t) = t2 {
+                        let _ = t.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
                     }
-                });
-            }
-        }
-        if let Some(err) = child.stderr.take() {
-            if let Some(ref t) = tx_clone {
-                let t2 = t.clone();
-                std::thread::spawn(move || {
-                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                        let _ = t2.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
+                    if !line.trim().is_empty() {
+                        if let Ok(mut g) = rec.lock() {
+                            g.push(line);
+                            if g.len() > 6 {
+                                g.remove(0);
+                            }
+                        }
                     }
-                });
-            }
-        }
+                }
+            })
+        });
+        let err_handle = child.stderr.take().map(|err| {
+            let t2 = tx_clone.clone();
+            let rec = recent_lines.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                    if let Some(ref t) = t2 {
+                        let _ = t.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
+                    }
+                    if !line.trim().is_empty() {
+                        if let Ok(mut g) = rec.lock() {
+                            g.push(line);
+                            if g.len() > 6 {
+                                g.remove(0);
+                            }
+                        }
+                    }
+                }
+            })
+        });
         let status = child.wait().map_err(|e| e.to_string())?;
+        if let Some(h) = out_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
         if !status.success() {
-            return Err(format!(
-                "horizon-prepare завершился с кодом {:?}. Убедитесь, что установлена Java 25 (вкладка Настройки).",
-                status.code()
-            ));
+            let tail = recent_lines
+                .lock()
+                .map(|g| g.join(" | "))
+                .unwrap_or_default();
+            return Err(if tail.is_empty() {
+                format!(
+                    "horizon-prepare завершился с кодом {:?}.",
+                    status.code()
+                )
+            } else {
+                format!(
+                    "horizon-prepare завершился с кодом {:?}: {tail}",
+                    status.code()
+                )
+            });
         }
         Ok(())
     })
