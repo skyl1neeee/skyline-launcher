@@ -188,7 +188,7 @@ fn run_ps_utf8_bom(script_body: &str) -> Result<(), String> {
     bytes.extend_from_slice(script_body.as_bytes());
     fs::write(&ps_path, bytes).map_err(|e| format!("Не удалось записать сценарий: {e}"))?;
 
-    let status = Command::new("powershell")
+    let mut child = Command::new("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -199,13 +199,33 @@ fn run_ps_utf8_bom(script_body: &str) -> Result<(), String> {
         ])
         .arg(&ps_path)
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
 
-    let _ = fs::remove_file(&ps_path);
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("PowerShell завершился с кодом {s}")),
-        Err(e) => Err(format!("Не удалось запустить PowerShell: {e}")),
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                let _ = fs::remove_file(&ps_path);
+                return if s.success() {
+                    Ok(())
+                } else {
+                    Err(format!("PowerShell завершился с кодом {s}"))
+                };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = fs::remove_file(&ps_path);
+                    return Err("Превышено время ожидания создания ярлыков.".to_string());
+                }
+                thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&ps_path);
+                return Err(format!("Ошибка ожидания PowerShell: {e}"));
+            }
+        }
     }
 }
 
@@ -371,51 +391,78 @@ unsafe fn set_font_and_child(
 }
 
 fn begin_gui_install(hwnd_main: HWND) {
-    let opts = {
+    let (
+        installing,
+        finished,
+        installed_exe,
+        hwnd_edit,
+        hwnd_install,
+        hwnd_browse,
+        hwnd_chk_desktop,
+        hwnd_chk_startmenu,
+        hwnd_chk_launch,
+    ) = {
+        let st = ui_state().lock().unwrap();
+        (
+            st.installing,
+            st.finished,
+            st.installed_exe.clone(),
+            st.hwnd_edit as HWND,
+            st.hwnd_install as HWND,
+            st.hwnd_browse as HWND,
+            st.hwnd_chk_desktop as HWND,
+            st.hwnd_chk_startmenu as HWND,
+            st.hwnd_chk_launch as HWND,
+        )
+    };
+
+    if installing {
+        return;
+    }
+
+    if finished {
+        if let Some(exe) = installed_exe {
+            if is_checked(hwnd_chk_launch) {
+                launch_installed_exe(&exe);
+            }
+        }
+        unsafe {
+            DestroyWindow(hwnd_main);
+        }
+        return;
+    }
+
+    let path_raw = get_edit_text(hwnd_edit).trim().to_string();
+    if path_raw.is_empty() {
+        let msg = to_wide("Укажите папку установки.");
+        let cap = to_wide("Skyline Launcher Setup");
+        unsafe {
+            MessageBoxW(hwnd_main, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+        return;
+    }
+
+    let opts = InstallOptions {
+        target_dir: PathBuf::from(path_raw),
+        create_desktop_shortcut: is_checked(hwnd_chk_desktop),
+        create_start_menu: is_checked(hwnd_chk_startmenu),
+        launch_after: is_checked(hwnd_chk_launch),
+    };
+
+    {
         let mut st = ui_state().lock().unwrap();
-        if st.installing {
-            return;
-        }
-        if st.finished {
-            if let Some(exe) = st.installed_exe.clone() {
-                if is_checked(st.hwnd_chk_launch as HWND) {
-                    launch_installed_exe(&exe);
-                }
-            }
-            unsafe {
-                DestroyWindow(hwnd_main);
-            }
-            return;
-        }
-        let path_raw = get_edit_text(st.hwnd_edit as HWND).trim().to_string();
-        if path_raw.is_empty() {
-            let msg = to_wide("Укажите папку установки.");
-            let cap = to_wide("Skyline Launcher Setup");
-            unsafe {
-                MessageBoxW(hwnd_main, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
-            }
-            return;
-        }
         st.installing = true;
         st.progress_pct = 2;
         st.status_text = "Подготовка к установке...".to_string();
         st.last_error = None;
-        unsafe {
-            EnableWindow(st.hwnd_install as HWND, 0);
-            EnableWindow(st.hwnd_browse as HWND, 0);
-            EnableWindow(st.hwnd_edit as HWND, 0);
-            EnableWindow(st.hwnd_chk_desktop as HWND, 0);
-            EnableWindow(st.hwnd_chk_startmenu as HWND, 0);
-        }
-        InstallOptions {
-            target_dir: PathBuf::from(path_raw),
-            create_desktop_shortcut: is_checked(st.hwnd_chk_desktop as HWND),
-            create_start_menu: is_checked(st.hwnd_chk_startmenu as HWND),
-            launch_after: is_checked(st.hwnd_chk_launch as HWND),
-        }
-    };
+    }
 
     unsafe {
+        EnableWindow(hwnd_install, 0);
+        EnableWindow(hwnd_browse, 0);
+        EnableWindow(hwnd_edit, 0);
+        EnableWindow(hwnd_chk_desktop, 0);
+        EnableWindow(hwnd_chk_startmenu, 0);
         InvalidateRect(hwnd_main, null(), 0);
     }
 
@@ -688,26 +735,29 @@ unsafe fn wnd_proc_inner(
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as isize;
-            match id {
-                IDC_BROWSE_BTN => {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("Выберите папку установки Skyline Launcher")
-                        .pick_folder()
-                    {
-                        let chosen = dir.join("Skyline Launcher");
-                        let w = to_wide(&chosen.display().to_string());
-                        let hwnd_edit = ui_state().lock().unwrap().hwnd_edit as HWND;
-                        SetWindowTextW(hwnd_edit, w.as_ptr());
+            let notify = (wparam >> 16) & 0xFFFF;
+            if notify == 0 {
+                match id {
+                    IDC_BROWSE_BTN => {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Выберите папку установки Skyline Launcher")
+                            .pick_folder()
+                        {
+                            let chosen = dir.join("Skyline Launcher");
+                            let w = to_wide(&chosen.display().to_string());
+                            let hwnd_edit = ui_state().lock().unwrap().hwnd_edit as HWND;
+                            SetWindowTextW(hwnd_edit, w.as_ptr());
+                        }
                     }
-                }
-                IDC_INSTALL_BTN => begin_gui_install(hwnd),
-                IDC_CANCEL_BTN => {
-                    let installing = ui_state().lock().unwrap().installing;
-                    if !installing {
-                        DestroyWindow(hwnd);
+                    IDC_INSTALL_BTN => begin_gui_install(hwnd),
+                    IDC_CANCEL_BTN => {
+                        let installing = ui_state().lock().unwrap().installing;
+                        if !installing {
+                            DestroyWindow(hwnd);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
             0
         }
