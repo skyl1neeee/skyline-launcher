@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 static PAYLOAD_ZIP: &[u8] = include_bytes!("../../dist/payload.zip");
 
-const APP_VERSION: &str = "0.3.1";
+const APP_VERSION: &str = "0.3.2";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IDC_PATH_EDIT: isize = 101;
