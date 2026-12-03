@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Skyline Launcher",
+  "version": "0.3.0",
+  "identifier": "dev.skyline.launcher",
+  "build": {
+    "frontendDist": "ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Skyline Launcher",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1020,
+        "minHeight": 660,
+        "center": true,
+        "decorations": false,
+        "resizable": true,
+        "backgroundColor": "#07080D"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' https://cdn.modrinth.com https://*.supabase.co data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

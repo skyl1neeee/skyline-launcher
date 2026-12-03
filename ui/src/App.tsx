@@ -1,0 +1,990 @@
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ErrorInfo, ReactNode } from "react";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import { listen } from "@tauri-apps/api/event";
+import { api } from "./api";
+import type {
+  Account,
+  CoopStateDto,
+  GameEngine,
+  HorizonBuildInfo,
+  InstalledMod,
+  Instance,
+  JavaInstallation,
+  LaunchEventDto,
+  LauncherConfig,
+  McVersionEntry,
+  ModLoader,
+  ModrinthVersion,
+  NavTab,
+  ThemeSettings,
+} from "./types";
+import { BackdropCanvas } from "./components/BackdropCanvas";
+import { CustomCursor } from "./components/CustomCursor";
+import { TitleBar } from "./components/TitleBar";
+import { Sidebar } from "./components/Sidebar";
+import {
+  CreateProfileModal,
+  EditProfileModal,
+  ModVersionsModal,
+} from "./components/ProfileModals";
+import { HomePage } from "./pages/HomePage";
+import { ProfilesPage } from "./pages/ProfilesPage";
+import { ModsPage } from "./pages/ModsPage";
+import { FriendsPage } from "./pages/FriendsPage";
+import { AccountsPage } from "./pages/AccountsPage";
+import { CustomizationPage, DEFAULT_THEME } from "./pages/CustomizationPage";
+import { LogsPage } from "./pages/LogsPage";
+import { SettingsPage } from "./pages/SettingsPage";
+
+interface ToastMsg {
+  id: number;
+  text: string;
+  isError: boolean;
+}
+
+function hexToRgbTuple(hex: string): string {
+  const clean = hex.replace("#", "").trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return "163, 255, 18";
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `${r}, ${g}, ${b}`;
+}
+
+function applyThemeToDocument(theme: ThemeSettings) {
+  const root = document.documentElement.style;
+  root.setProperty("--accent", theme.accent_hex || "#A3FF12");
+  root.setProperty("--accent-2", theme.accent_secondary_hex || "#45FF2A");
+  root.setProperty("--accent-rgb", hexToRgbTuple(theme.accent_hex || "#A3FF12"));
+  root.setProperty(
+    "--accent2-rgb",
+    hexToRgbTuple(theme.accent_secondary_hex || "#45FF2A")
+  );
+  root.setProperty("--glass-blur", `${theme.glass_blur ?? 24}px`);
+  root.setProperty("--glass-alpha", `${((theme.glass_opacity ?? 62) / 100).toFixed(2)}`);
+  root.setProperty("--bg-blur", `${theme.bg_blur ?? 8}px`);
+  root.setProperty("--card-radius", `${theme.card_radius ?? 18}px`);
+  root.setProperty("--sheen-alpha", theme.metallic_sheen ? "0.11" : "0.02");
+  root.setProperty(
+    "--bevel-border",
+    theme.metallic_sheen ? "rgba(255, 255, 255, 0.17)" : "rgba(255, 255, 255, 0.08)"
+  );
+}
+
+class ScreenErrorBoundary extends Component<
+  { tabKey: string; onRecover: () => void; children: ReactNode },
+  { error: string | null }
+> {
+  state = { error: null as string | null };
+
+  static getDerivedStateFromError(err: Error) {
+    return { error: err?.message || String(err) };
+  }
+
+  componentDidCatch(err: Error, info: ErrorInfo) {
+    console.error("Screen render error:", err, info);
+  }
+
+  componentDidUpdate(prevProps: { tabKey: string }) {
+    if (prevProps.tabKey !== this.props.tabKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          className="glass-panel"
+          style={{ padding: 24, borderRadius: 18, color: "#FDA4AF" }}
+        >
+          <div className="font-display" style={{ fontSize: 16, marginBottom: 8 }}>
+            Ошибка отображения экрана
+          </div>
+          <div className="font-mono" style={{ fontSize: 12, marginBottom: 14 }}>
+            {this.state.error}
+          </div>
+          <button
+            className="studio-btn"
+            onClick={() => {
+              this.setState({ error: null });
+              this.props.onRecover();
+            }}
+          >
+            На главную
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App() {
+  const spotlightRef = useRef<HTMLDivElement | null>(null);
+
+  const [config, setConfig] = useState<LauncherConfig | null>(null);
+  const [customBgDataUrl, setCustomBgDataUrl] = useState<string | null>(null);
+  const [javaInstallations, setJavaInstallations] = useState<JavaInstallation[]>([]);
+  const [vanillaModsDir, setVanillaModsDir] = useState<string | null>(null);
+  const [mcVersions, setMcVersions] = useState<McVersionEntry[]>([]);
+  const [horizonBuilds, setHorizonBuilds] = useState<HorizonBuildInfo[]>([]);
+  const [coopState, setCoopState] = useState<CoopStateDto>({
+    host: {
+      active: false,
+      local_port: 25565,
+      room_code: null,
+      upnp_addr: null,
+      upnp_note: null,
+      active_peers: 0,
+      total_connections: 0,
+      status_text: "Туннель не запущен",
+    },
+    join: {
+      active: false,
+      host_nick: "",
+      room_name: "",
+      local_connect_addr: null,
+      active_streams: 0,
+      status_text: "Нет подключения",
+    },
+  });
+  const [avatarDataUrls, setAvatarDataUrls] = useState<Record<string, string>>({});
+  const [installedMods, setInstalledMods] = useState<InstalledMod[]>([]);
+
+  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [isLaunching, setIsLaunching] = useState(false);
+  const [launchStage, setLaunchStage] = useState("");
+  const [launchProgress, setLaunchProgress] = useState<{
+    label: string;
+    current: number;
+    total: number;
+  } | null>(null);
+  const [logs, setLogs] = useState<string[]>([
+    "Skyline Launcher инициализирован. Выберите сборку, аккаунт и нажмите «ИГРАТЬ».",
+  ]);
+
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [editingInstance, setEditingInstance] = useState<Instance | null>(null);
+  const [versionsModal, setVersionsModal] = useState<{
+    projectId: string;
+    title: string;
+    projectType: string;
+    loading: boolean;
+    versions: ModrinthVersion[];
+    error: string | null;
+  } | null>(null);
+
+  const [toast, setToast] = useState<ToastMsg | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const themeSaveTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((text: string, isError = false) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), text, isError });
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4600);
+  }, []);
+
+  const activeInstance = useMemo(() => {
+    if (!config) return null;
+    return (
+      config.instances.find((i) => i.id === config.selected_instance_id) ||
+      config.instances[0] ||
+      null
+    );
+  }, [config]);
+
+  const activeAccount = useMemo(() => {
+    if (!config) return null;
+    return (
+      config.accounts.find((a) => a.id === config.selected_account_id) ||
+      config.accounts[0] ||
+      null
+    );
+  }, [config]);
+
+  const activeTheme: ThemeSettings = config?.theme ?? DEFAULT_THEME;
+
+  // Apply live CSS variables whenever theme changes
+  useEffect(() => {
+    applyThemeToDocument(activeTheme);
+    if (activeTheme.spotlight_enabled) {
+      document.body.classList.remove("no-global-spotlight");
+    } else {
+      document.body.classList.add("no-global-spotlight");
+    }
+  }, [activeTheme]);
+
+  // Initial load + Tauri event listeners
+  useEffect(() => {
+    api
+      .getInitialState()
+      .then((state) => {
+        const mergedTheme = { ...DEFAULT_THEME, ...(state.config.theme || {}) };
+        setConfig({ ...state.config, theme: mergedTheme });
+        setCustomBgDataUrl(state.custom_bg_data_url || null);
+        setJavaInstallations(state.java_installations);
+        setVanillaModsDir(state.vanilla_mods_dir);
+        setIsLaunching(state.is_launching);
+        if (state.coop_state) setCoopState(state.coop_state);
+        if (state.avatar_data_urls) setAvatarDataUrls(state.avatar_data_urls);
+        if (state.initial_tab) {
+          setActiveTab(state.initial_tab);
+        }
+      })
+      .catch((e) => showToast(`Ошибка инициализации: ${e}`, true));
+
+    api
+      .fetchVersions()
+      .then(setMcVersions)
+      .catch(() => {});
+
+    api
+      .fetchHorizonReleases()
+      .then(setHorizonBuilds)
+      .catch(() => {});
+
+    const unlistenLaunch = listen<LaunchEventDto>("launch-event", (ev) => {
+      const payload = ev.payload;
+      if (payload.kind === "stage") {
+        setLaunchStage(payload.stage);
+        setLaunchProgress(null);
+        setLogs((prev) => [...prev.slice(-2200), `[Лаунчер] ${payload.stage}`]);
+      } else if (payload.kind === "progress") {
+        setLaunchStage(payload.label);
+        setLaunchProgress({
+          label: payload.label,
+          current: payload.current,
+          total: payload.total,
+        });
+      } else if (payload.kind === "log") {
+        setLogs((prev) => [...prev.slice(-2200), payload.line]);
+      } else if (payload.kind === "finished") {
+        setIsLaunching(false);
+        setLaunchProgress(null);
+        setLaunchStage(payload.ok ? payload.message : `Ошибка: ${payload.message}`);
+        setLogs((prev) => [
+          ...prev.slice(-2200),
+          payload.ok
+            ? `[Лаунчер] ${payload.message}`
+            : `[ОШИБКА] ${payload.message}`,
+        ]);
+        if (!payload.ok) {
+          showToast(payload.message, true);
+        }
+      }
+    });
+
+    const unlistenAccount = listen<Account>("account-updated", (ev) => {
+      setConfig((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          accounts: prev.accounts.map((a) =>
+            a.id === ev.payload.id ? ev.payload : a
+          ),
+        };
+      });
+    });
+
+    return () => {
+      unlistenLaunch.then((fn) => fn());
+      unlistenAccount.then((fn) => fn());
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!activeInstance) {
+      setInstalledMods([]);
+      return;
+    }
+    api
+      .listInstalledMods(activeInstance.id)
+      .then(setInstalledMods)
+      .catch(() => setInstalledMods([]));
+  }, [activeInstance?.id]);
+
+  const handleThemeChange = (nextTheme: ThemeSettings) => {
+    setConfig((prev) => (prev ? { ...prev, theme: nextTheme } : prev));
+    if (themeSaveTimerRef.current) window.clearTimeout(themeSaveTimerRef.current);
+    themeSaveTimerRef.current = window.setTimeout(() => {
+      api.saveTheme(nextTheme).catch((e) => showToast(String(e), true));
+    }, 180);
+  };
+
+  const handleUxChange = async (patch: {
+    customCursor?: boolean;
+    reducedMotion?: boolean;
+  }) => {
+    if (!config) return;
+    const nextCursor = patch.customCursor ?? config.custom_cursor;
+    const nextReduced = patch.reducedMotion ?? config.reduced_motion;
+    const nextCfg = await api.saveSettings({
+      defaultMemoryMb: config.default_memory_mb,
+      closeOnLaunch: config.close_on_launch,
+      showSnapshots: config.show_snapshots,
+      customCursor: nextCursor,
+      reducedMotion: nextReduced,
+    });
+    setConfig(nextCfg);
+  };
+
+  const handlePickBackgroundImage = async () => {
+    try {
+      const res = await api.pickBackgroundImage();
+      if (res) {
+        setConfig(res.config);
+        setCustomBgDataUrl(res.data_url);
+        showToast("Фоновое изображение обновлено!");
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleLaunch = async (targetInstanceId?: string, serverOverride?: string) => {
+    const id = targetInstanceId || activeInstance?.id;
+    if (!id) {
+      showToast("Сначала выберите сборку!", true);
+      return;
+    }
+    if (!activeAccount) {
+      showToast("Войдите в Skyline Cloud, Ely.by или создайте оффлайн-аккаунт!", true);
+      setActiveTab("accounts");
+      return;
+    }
+    setIsLaunching(true);
+    setLaunchStage("Подготовка запуска...");
+    setLaunchProgress(null);
+    setLogs((prev) => [
+      ...prev.slice(-2200),
+      `=== Запуск сборки (${activeAccount.username} • ${activeAccount.kind}) ===`,
+    ]);
+    try {
+      await api.launchInstance(id, serverOverride ?? null);
+    } catch (e) {
+      setIsLaunching(false);
+      setLaunchStage("");
+      showToast(String(e), true);
+    }
+  };
+
+  const handleDownloadVersion = async (instanceId: string) => {
+    setLaunchStage("Проверка и загрузка файлов версии...");
+    try {
+      await api.downloadJavaVersionFiles(instanceId);
+      setLaunchStage("");
+      setLaunchProgress(null);
+      showToast("Файлы версии загружены и готовы к запуску!");
+    } catch (e) {
+      setLaunchStage("");
+      showToast(String(e), true);
+    }
+  };
+
+  const handleDownloadHorizon = async (channel: string, downloadUrl: string) => {
+    setLaunchStage(`Скачивание Horizon (${channel})...`);
+    try {
+      const updated = await api.downloadHorizonBuild(channel, downloadUrl);
+      setHorizonBuilds(updated);
+      setLaunchStage("");
+      showToast(`Сборка Horizon (${channel}) готова!`);
+    } catch (e) {
+      setLaunchStage("");
+      showToast(String(e), true);
+    }
+  };
+
+  const handleImportPack = async () => {
+    try {
+      const res = await api.importInstancePack();
+      if (res.imported) {
+        setConfig(res.config);
+        showToast(`Импортирована сборка «${res.new_instance_name || "Сборка"}»`);
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleExportPack = async (instanceId: string, includeWorlds = false) => {
+    try {
+      const res = await api.exportInstancePack(instanceId, includeWorlds);
+      if (res.exported) {
+        showToast(`Сборка экспортирована (${res.file_count} файлов)`);
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleSelectInstance = async (id: string) => {
+    try {
+      const next = await api.selectInstance(id);
+      setConfig(next);
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleCreateInstance = async (params: {
+    name: string;
+    mcVersion: string;
+    loader: ModLoader;
+    loaderVersion: string | null;
+    memoryMb: number;
+    engine?: GameEngine;
+    horizonChannel?: string | null;
+  }) => {
+    try {
+      const next = await api.createInstance(params);
+      setConfig(next);
+      showToast(`Сборка «${params.name}» создана`);
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleUpdateInstance = async (params: {
+    id: string;
+    name: string;
+    memoryMb: number;
+    javaPath: string | null;
+    jvmArgs: string;
+    windowWidth: number | null;
+    windowHeight: number | null;
+    horizonChannel?: string | null;
+    horizonRenderDistance?: number | null;
+    horizonCreative?: boolean | null;
+    horizonWorld?: string | null;
+    autoServer?: string | null;
+  }) => {
+    try {
+      const next = await api.updateInstance(params);
+      setConfig(next);
+      showToast("Настройки сборки сохранены");
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleDeleteInstance = async (id: string) => {
+    try {
+      const next = await api.deleteInstance(id);
+      setConfig(next);
+      showToast("Профиль удалён");
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleOpenVersionsModal = async (
+    projectId: string,
+    title: string,
+    projectType: string
+  ) => {
+    if (!activeInstance) return;
+    setVersionsModal({
+      projectId,
+      title,
+      projectType,
+      loading: true,
+      versions: [],
+      error: null,
+    });
+    try {
+      const versions = await api.getModVersions({
+        projectId,
+        mcVersion: activeInstance.mc_version,
+        loader: activeInstance.loader,
+        projectType,
+      });
+      setVersionsModal((prev) =>
+        prev && prev.projectId === projectId
+          ? { ...prev, loading: false, versions }
+          : prev
+      );
+    } catch (e) {
+      setVersionsModal((prev) =>
+        prev && prev.projectId === projectId
+          ? { ...prev, loading: false, error: String(e) }
+          : prev
+      );
+    }
+  };
+
+  const handleInstallSpecificModVersion = async (
+    projectId: string,
+    title: string,
+    versionId: string,
+    projectType: string
+  ) => {
+    if (!activeInstance) return;
+    try {
+      const res = await api.installMod({
+        instanceId: activeInstance.id,
+        projectId,
+        explicitVersionId: versionId,
+        projectType,
+      });
+      setInstalledMods(res.installed_mods);
+      showToast(`Установлено для «${title}»: ${res.installed_files.join(", ") || "актуально"}`);
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  if (!config) {
+    return (
+      <div
+        style={{
+          height: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: "var(--text-secondary)",
+          fontFamily: "var(--font-display)",
+        }}
+      >
+        Загрузка Skyline Launcher...
+      </div>
+    );
+  }
+
+  return (
+    <MotionConfig reducedMotion={config.reduced_motion ? "always" : "user"}>
+      <BackdropCanvas
+        theme={activeTheme}
+        customBgDataUrl={customBgDataUrl}
+        spotlightRef={spotlightRef}
+      />
+
+      <CustomCursor
+        enabled={config.custom_cursor && !config.reduced_motion}
+        accentHex={activeTheme.accent_hex}
+        spotlightRef={spotlightRef}
+      />
+
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          height: "100%",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        <TitleBar
+          activeInstance={activeInstance}
+          isLaunching={isLaunching}
+          launchStage={launchStage}
+          onOpenCustomize={setActiveTab}
+        />
+
+        <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
+          <Sidebar
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            activeAccount={activeAccount}
+            avatarDataUrls={avatarDataUrls}
+            modsCount={installedMods.filter((m) => m.enabled).length}
+            friendsOnlineCount={coopState.host.active ? coopState.host.active_peers : 0}
+            isLaunching={isLaunching}
+          />
+
+          <main
+            style={{
+              flex: 1,
+              minWidth: 0,
+              overflowY: activeTab === "mods" || activeTab === "logs" ? "hidden" : "auto",
+              padding: "22px 26px",
+              display: "flex",
+              flexDirection: "column",
+            }}
+          >
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeTab}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                }}
+              >
+                <ScreenErrorBoundary
+                  tabKey={activeTab}
+                  onRecover={() => setActiveTab("home")}
+                >
+                  {activeTab === "home" && (
+                    <HomePage
+                      activeInstance={activeInstance}
+                      instances={config.instances}
+                      activeAccount={activeAccount}
+                      avatarSrc={
+                        activeAccount
+                          ? avatarDataUrls[activeAccount.id] ||
+                            activeAccount.avatar_url ||
+                            null
+                          : null
+                      }
+                      installedMods={installedMods}
+                      javaInstallations={javaInstallations}
+                      isLaunching={isLaunching}
+                      launchStage={launchStage}
+                      launchProgress={launchProgress}
+                      tiltEnabled={activeTheme.tilt_enabled}
+                      spotlightEnabled={activeTheme.spotlight_enabled}
+                      onLaunch={() => handleLaunch()}
+                      onSelectInstance={handleSelectInstance}
+                      onOpenCreateProfile={() => setCreateModalOpen(true)}
+                      onEditProfile={setEditingInstance}
+                      onImportPack={handleImportPack}
+                      onExportPack={handleExportPack}
+                      onPickAvatar={async (id) => {
+                        try {
+                          const res = await api.pickAccountAvatar(id);
+                          if (res) {
+                            setConfig(res.config);
+                            setAvatarDataUrls(res.avatar_data_urls);
+                            showToast("Аватарка обновлена!");
+                          }
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onNavigate={setActiveTab}
+                    />
+                  )}
+
+                  {activeTab === "profiles" && (
+                    <ProfilesPage
+                      instances={config.instances}
+                      horizonBuilds={horizonBuilds}
+                      selectedInstanceId={activeInstance?.id || null}
+                      isLaunching={isLaunching}
+                      onSelect={handleSelectInstance}
+                      onLaunch={(id) => handleLaunch(id)}
+                      onOpenCreate={() => setCreateModalOpen(true)}
+                      onEdit={setEditingInstance}
+                      onDelete={handleDeleteInstance}
+                      onImportPack={handleImportPack}
+                      onExportPack={handleExportPack}
+                      onDownloadVersion={handleDownloadVersion}
+                      onDownloadHorizon={handleDownloadHorizon}
+                      onRefreshHorizon={async () => {
+                        try {
+                          setHorizonBuilds(await api.fetchHorizonReleases());
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                    />
+                  )}
+
+                  {activeTab === "mods" && (
+                    <ModsPage
+                      instances={config.instances}
+                      activeInstance={activeInstance}
+                      installedMods={installedMods}
+                      vanillaModsDir={vanillaModsDir}
+                      onSelectInstance={handleSelectInstance}
+                      onModsUpdated={setInstalledMods}
+                      onOpenVersionsModal={handleOpenVersionsModal}
+                      onGoProfiles={() => setActiveTab("profiles")}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activeTab === "friends" && (
+                    <FriendsPage
+                      friends={config.friends || []}
+                      coopState={coopState}
+                      activeInstance={activeInstance}
+                      isLaunching={isLaunching}
+                      onCoopChange={setCoopState}
+                      onAddFriend={async (nick, note, code) => {
+                        try {
+                          setConfig(await api.addFriend(nick, note, code));
+                          showToast(`Друг «${nick}» добавлен`);
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onRemoveFriend={async (id) => {
+                        setConfig(await api.removeFriend(id));
+                      }}
+                      onToggleFavorite={async (id) => {
+                        setConfig(await api.toggleFriendFavorite(id));
+                      }}
+                      onLaunchToServer={async (addr) => {
+                        await handleLaunch(undefined, addr);
+                      }}
+                      onNotify={(m) => showToast(m)}
+                    />
+                  )}
+
+                  {activeTab === "accounts" && (
+                    <AccountsPage
+                      accounts={config.accounts}
+                      selectedAccountId={activeAccount?.id || null}
+                      avatarDataUrls={avatarDataUrls}
+                      onCloudRegister={async (username, password, email) => {
+                        const res = await api.cloudRegister(username, password, email);
+                        setConfig(res.config);
+                        setAvatarDataUrls(res.avatar_data_urls);
+                        showToast(`Аккаунт Skyline Cloud «${username}» зарегистрирован!`);
+                      }}
+                      onCloudLogin={async (login, password) => {
+                        const res = await api.cloudLogin(login, password);
+                        setConfig(res.config);
+                        setAvatarDataUrls(res.avatar_data_urls);
+                        showToast("Успешный вход в Skyline Cloud!");
+                      }}
+                      onCreateOffline={async (nick) => {
+                        try {
+                          const res = await api.createOffline(nick);
+                          setConfig(res.config);
+                          setAvatarDataUrls(res.avatar_data_urls);
+                          showToast(`Создан оффлайн-аккаунт «${nick.trim()}»`);
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onLoginEly={async (login, pass, totp) => {
+                        const res = await api.loginEly(login, pass, totp);
+                        if (res.ok && res.config) {
+                          setConfig(res.config);
+                          if (res.avatar_data_urls) {
+                            setAvatarDataUrls(res.avatar_data_urls);
+                          }
+                          showToast("Успешный вход через Ely.by!");
+                        }
+                        return {
+                          ok: res.ok,
+                          needsTwoFactor: res.needs_two_factor,
+                          error: res.error,
+                        };
+                      }}
+                      onSelectAccount={async (id) => {
+                        try {
+                          const res = await api.selectAccount(id);
+                          setConfig(res.config);
+                          setAvatarDataUrls(res.avatar_data_urls);
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onDeleteAccount={async (id) => {
+                        try {
+                          const res = await api.deleteAccount(id);
+                          setConfig(res.config);
+                          setAvatarDataUrls(res.avatar_data_urls);
+                          showToast("Аккаунт удалён");
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onPickAvatar={async (id) => {
+                        try {
+                          const res = await api.pickAccountAvatar(id);
+                          if (res) {
+                            setConfig(res.config);
+                            setAvatarDataUrls(res.avatar_data_urls);
+                            showToast("Аватарка обновлена!");
+                          }
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onClearAvatar={async (id) => {
+                        try {
+                          const res = await api.clearAccountAvatar(id);
+                          setConfig(res.config);
+                          setAvatarDataUrls(res.avatar_data_urls);
+                          showToast("Аватарка сброшена");
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activeTab === "customize" && (
+                    <CustomizationPage
+                      theme={activeTheme}
+                      customBgDataUrl={customBgDataUrl}
+                      customCursor={config.custom_cursor}
+                      reducedMotion={config.reduced_motion}
+                      onChangeTheme={handleThemeChange}
+                      onChangeUx={handleUxChange}
+                      onPickBackgroundImage={handlePickBackgroundImage}
+                    />
+                  )}
+
+                  {activeTab === "logs" && (
+                    <LogsPage
+                      logs={logs}
+                      isLaunching={isLaunching}
+                      launchStage={launchStage}
+                      launchProgress={launchProgress}
+                      onClear={() => setLogs([])}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activeTab === "settings" && (
+                    <SettingsPage
+                      config={config}
+                      javaInstallations={javaInstallations}
+                      onSaveSettings={async (params) => {
+                        const next = await api.saveSettings(params);
+                        setConfig(next);
+                      }}
+                      onPickDataDir={async () => {
+                        const state = await api.pickDataDir();
+                        if (state) {
+                          setConfig(state.config);
+                          setJavaInstallations(state.java_installations);
+                          showToast("Папка данных обновлена");
+                        }
+                      }}
+                      onRescanJava={async () => {
+                        const list = await api.rescanJava();
+                        setJavaInstallations(list);
+                        showToast(`Найдено установок Java: ${list.length}`);
+                      }}
+                      onInstallJava={async (major) => {
+                        try {
+                          const list = await api.installAdoptiumJava(major);
+                          setJavaInstallations(list);
+                          showToast(`Temurin Java ${major} успешно установлена!`);
+                        } catch (e) {
+                          showToast(String(e), true);
+                        }
+                      }}
+                    />
+                  )}
+                </ScreenErrorBoundary>
+              </motion.div>
+            </AnimatePresence>
+          </main>
+        </div>
+      </div>
+
+      {/* Modals */}
+      <CreateProfileModal
+        open={createModalOpen}
+        onClose={() => setCreateModalOpen(false)}
+        versions={mcVersions}
+        horizonBuilds={horizonBuilds}
+        showSnapshots={config.show_snapshots}
+        defaultMemoryMb={config.default_memory_mb}
+        onCreate={handleCreateInstance}
+      />
+
+      <EditProfileModal
+        instance={editingInstance}
+        onClose={() => setEditingInstance(null)}
+        onSave={handleUpdateInstance}
+      />
+
+      <ModVersionsModal
+        modal={versionsModal}
+        onClose={() => setVersionsModal(null)}
+        onInstallVersion={handleInstallSpecificModVersion}
+      />
+
+      {/* Persistent Mini Launch Bar */}
+      <AnimatePresence>
+        {isLaunching && activeTab !== "home" && activeTab !== "logs" && (
+          <motion.button
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            onClick={() => setActiveTab("logs")}
+            className="glass-panel"
+            style={{
+              position: "fixed",
+              left: 250,
+              bottom: 18,
+              zIndex: 150,
+              padding: "10px 16px",
+              borderRadius: 14,
+              borderColor: "rgba(var(--accent-rgb), 0.45)",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              color: "#F8FAFC",
+              fontSize: 12.5,
+            }}
+          >
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                background: "var(--accent)",
+                boxShadow: "0 0 10px var(--accent)",
+              }}
+            />
+            <span>{launchProgress ? launchProgress.label : launchStage}</span>
+            {launchProgress && launchProgress.total > 0 && (
+              <span className="font-mono" style={{ color: "var(--accent)" }}>
+                {Math.round((launchProgress.current / launchProgress.total) * 100)}%
+              </span>
+            )}
+          </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* Floating Toast */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.id}
+            initial={{ opacity: 0, y: 18, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 10, scale: 0.95 }}
+            transition={{ type: "spring", stiffness: 400, damping: 28 }}
+            className="glass-panel"
+            style={{
+              position: "fixed",
+              right: 22,
+              bottom: 20,
+              zIndex: 300,
+              maxWidth: 420,
+              padding: "12px 16px",
+              borderRadius: 14,
+              background: toast.isError
+                ? "rgba(88, 18, 32, 0.9)"
+                : "rgba(15, 28, 12, 0.9)",
+              borderColor: toast.isError
+                ? "rgba(251, 113, 133, 0.55)"
+                : "rgba(var(--accent-rgb), 0.55)",
+              color: "#F8FAFC",
+              fontSize: 13,
+              lineHeight: 1.4,
+            }}
+          >
+            {toast.text}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </MotionConfig>
+  );
+}

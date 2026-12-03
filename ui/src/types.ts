@@ -1,0 +1,306 @@
+export type NavTab =
+  | "home"
+  | "profiles"
+  | "mods"
+  | "friends"
+  | "accounts"
+  | "customize"
+  | "logs"
+  | "settings";
+
+export type AccountKind = "Offline" | "ElyBy" | "SkylineCloud";
+export type GameEngine = "Java" | "RustHorizon";
+export type ModLoader = "Vanilla" | "Fabric" | "Quilt" | "NeoForge" | "Forge";
+
+export interface ThemeSettings {
+  preset_id: string;
+  accent_hex: string;
+  accent_secondary_hex: string;
+  backdrop_style: "skyline" | "matrix" | "obsidian" | "custom-image" | string;
+  custom_bg_path: string | null;
+  glass_blur: number;
+  glass_opacity: number;
+  bg_blur: number;
+  card_radius: number;
+  metallic_sheen: boolean;
+  spotlight_enabled: boolean;
+  tilt_enabled: boolean;
+}
+
+export interface Account {
+  id: string;
+  kind: AccountKind;
+  username: string;
+  uuid: string;
+  ely_login: string | null;
+  access_token: string | null;
+  client_token: string | null;
+  avatar_path?: string | null;
+  avatar_url?: string | null;
+  remote_user_id?: string | null;
+  created_at: string;
+}
+
+export interface Instance {
+  id: string;
+  name: string;
+  mc_version: string;
+  loader: ModLoader;
+  loader_version: string | null;
+  memory_mb: number;
+  java_path: string | null;
+  jvm_args: string;
+  window_width: number | null;
+  window_height: number | null;
+  created_at: string;
+  engine: GameEngine;
+  horizon_channel?: string | null;
+  horizon_render_distance?: number | null;
+  horizon_creative?: boolean;
+  horizon_world?: string | null;
+  auto_server?: string | null;
+}
+
+export interface FriendEntry {
+  id: string;
+  nickname: string;
+  note: string;
+  favorite: boolean;
+  last_room_code: string | null;
+  added_at: string;
+}
+
+export interface HorizonBuildInfo {
+  id: string;
+  label: string;
+  channel: string;
+  mc_version: string;
+  date: string;
+  download_url: string | null;
+  sha256: string | null;
+  installed: boolean;
+  prepared: boolean;
+  root_path: string | null;
+}
+
+export interface HorizonExtrasSettings {
+  fullbright: boolean;
+  dynamic_lights: boolean;
+  zoom: boolean;
+  zoom_level: number;
+  zoom_smooth: boolean;
+  fps: boolean;
+  fps_corner: string;
+  fps_lows: boolean;
+  keystrokes: boolean;
+  keystrokes_corner: string;
+  keystrokes_cps: boolean;
+  minimap: boolean;
+  minimap_corner: string;
+  minimap_size: number;
+  minimap_shape: string;
+  minimap_zoom: number;
+  minimap_rotate: boolean;
+  auto_reconnect: boolean;
+  mouse_tweaks: boolean;
+  mouse_tweaks_wheel: boolean;
+  sort: boolean;
+  discord_presence: boolean;
+}
+
+export interface HorizonModItem {
+  id: string;
+  file_name: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: string;
+  enabled: boolean;
+  size_bytes: number;
+}
+
+export interface HorizonRemoteMod {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: string;
+  author: string;
+  download_url: string;
+}
+
+export interface HorizonModsState {
+  extras: HorizonExtrasSettings;
+  hmods: HorizonModItem[];
+  registry_online: boolean;
+  registry_note: string;
+  remote_mods: HorizonRemoteMod[];
+}
+
+export interface CoopHostStatus {
+  active: boolean;
+  local_port: number;
+  room_code: string | null;
+  upnp_addr: string | null;
+  upnp_note: string | null;
+  active_peers: number;
+  total_connections: number;
+  status_text: string;
+}
+
+export interface CoopJoinStatus {
+  active: boolean;
+  host_nick: string;
+  room_name: string;
+  local_connect_addr: string | null;
+  active_streams: number;
+  status_text: string;
+}
+
+export interface CoopStateDto {
+  host: CoopHostStatus;
+  join: CoopJoinStatus;
+}
+
+export interface LauncherConfig {
+  data_dir: string;
+  selected_account_id: string | null;
+  selected_instance_id: string | null;
+  accounts: Account[];
+  instances: Instance[];
+  default_memory_mb: number;
+  close_on_launch: boolean;
+  show_snapshots: boolean;
+  custom_cursor: boolean;
+  reduced_motion: boolean;
+  theme: ThemeSettings;
+  friends: FriendEntry[];
+}
+
+export interface JavaInstallation {
+  path: string;
+  major_version: number;
+  full_version: string;
+  vendor: string;
+}
+
+export interface InstalledMod {
+  file_name: string;
+  file_path: string;
+  enabled: boolean;
+  name: string;
+  version: string;
+  mod_id: string;
+  description: string;
+  loader_hint: string;
+  size_bytes: number;
+  modrinth_project_id: string | null;
+  modrinth_version_id: string | null;
+}
+
+export interface McVersionEntry {
+  id: string;
+  type: string;
+  url: string;
+  releaseTime: string;
+}
+
+export interface ModrinthHit {
+  project_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  author: string;
+  downloads: number;
+  icon_url: string | null;
+  categories: string[];
+  latest_version: string | null;
+}
+
+export interface ModrinthSearchResponse {
+  hits: ModrinthHit[];
+  total_hits: number;
+}
+
+export interface ModrinthFile {
+  hashes: Record<string, string>;
+  url: string;
+  filename: string;
+  primary: boolean;
+  size: number;
+}
+
+export interface ModrinthVersion {
+  id: string;
+  project_id: string;
+  name: string;
+  version_number: string;
+  version_type: string;
+  loaders: string[];
+  game_versions: string[];
+  files: ModrinthFile[];
+}
+
+export interface ModUpdateInfo {
+  latest_version_id: string;
+  latest_version_number: string;
+}
+
+export interface InitialStateDto {
+  config: LauncherConfig;
+  java_installations: JavaInstallation[];
+  vanilla_mods_dir: string | null;
+  is_launching: boolean;
+  initial_tab?: NavTab | null;
+  custom_bg_data_url?: string | null;
+  horizon_local_available: boolean;
+  horizon_local_mc_version: string | null;
+  coop_state: CoopStateDto;
+  avatar_data_urls: Record<string, string>;
+}
+
+export interface AccountsMutationDto {
+  config: LauncherConfig;
+  avatar_data_urls: Record<string, string>;
+}
+
+export interface PickedBackgroundDto {
+  config: LauncherConfig;
+  data_url: string;
+}
+
+export interface ElyLoginDto {
+  ok: boolean;
+  needs_two_factor: boolean;
+  error: string | null;
+  config: LauncherConfig | null;
+  avatar_data_urls?: Record<string, string> | null;
+}
+
+export interface InstallModResultDto {
+  installed_files: string[];
+  installed_mods: InstalledMod[];
+}
+
+export interface ImportModsDto {
+  imported_count: number;
+  installed_mods: InstalledMod[];
+}
+
+export interface ExportPackDto {
+  exported: boolean;
+  path: string | null;
+  file_count: number;
+}
+
+export interface ImportPackDto {
+  imported: boolean;
+  config: LauncherConfig;
+  new_instance_name: string | null;
+}
+
+export type LaunchEventDto =
+  | { kind: "stage"; stage: string }
+  | { kind: "progress"; label: string; current: number; total: number }
+  | { kind: "log"; line: string }
+  | { kind: "finished"; ok: boolean; message: string };

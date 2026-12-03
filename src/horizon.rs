@@ -1,0 +1,1130 @@
+use crate::config::{instance_dir, sanitize_slug};
+use crate::java::discover_java_installations;
+use crate::models::{Account, Instance, LaunchProgress};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc::Sender;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonBuildInfo {
+    pub id: String,
+    pub label: String,
+    pub channel: String,
+    pub mc_version: String,
+    pub date: String,
+    pub download_url: Option<String>,
+    pub sha256: Option<String>,
+    pub installed: bool,
+    pub prepared: bool,
+    pub root_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HorizonExtrasSettings {
+    pub fullbright: bool,
+    pub dynamic_lights: bool,
+    pub zoom: bool,
+    pub zoom_level: u32,
+    pub zoom_smooth: bool,
+    pub fps: bool,
+    pub fps_corner: String,
+    pub fps_lows: bool,
+    pub keystrokes: bool,
+    pub keystrokes_corner: String,
+    pub keystrokes_cps: bool,
+    pub minimap: bool,
+    pub minimap_corner: String,
+    pub minimap_size: u32,
+    pub minimap_shape: String,
+    pub minimap_zoom: u32,
+    pub minimap_rotate: bool,
+    pub auto_reconnect: bool,
+    pub mouse_tweaks: bool,
+    pub mouse_tweaks_wheel: bool,
+    pub sort: bool,
+    pub discord_presence: bool,
+}
+
+impl Default for HorizonExtrasSettings {
+    fn default() -> Self {
+        Self {
+            fullbright: false,
+            dynamic_lights: false,
+            zoom: true,
+            zoom_level: 4,
+            zoom_smooth: true,
+            fps: true,
+            fps_corner: "top_left".to_string(),
+            fps_lows: false,
+            keystrokes: false,
+            keystrokes_corner: "top_left".to_string(),
+            keystrokes_cps: true,
+            minimap: false,
+            minimap_corner: "top_right".to_string(),
+            minimap_size: 96,
+            minimap_shape: "square".to_string(),
+            minimap_zoom: 1,
+            minimap_rotate: false,
+            auto_reconnect: true,
+            mouse_tweaks: true,
+            mouse_tweaks_wheel: true,
+            sort: false,
+            discord_presence: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonModItem {
+    pub id: String,
+    pub file_name: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonModsState {
+    pub extras: HorizonExtrasSettings,
+    pub hmods: Vec<HorizonModItem>,
+    pub registry_online: bool,
+    pub registry_note: String,
+    pub remote_mods: Vec<HorizonRemoteMod>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonRemoteMod {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub kind: String,
+    pub author: String,
+    pub download_url: String,
+}
+
+/// Searches adjacent folders and workspace parents for a pre-installed `horizon-client.exe`.
+pub fn detect_local_horizon_root() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            candidates.push(p.to_path_buf());
+        }
+        if let Some(gp) = cwd.parent().and_then(|p| p.parent()) {
+            candidates.push(gp.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+            if let Some(p) = dir.parent() {
+                candidates.push(p.to_path_buf());
+            }
+            if let Some(gp) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(gp.to_path_buf());
+            }
+        }
+    }
+
+    for cand in candidates {
+        if cand.join("horizon-client.exe").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn horizon_builds_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("horizon-builds")
+}
+
+pub fn resolve_horizon_root(data_dir: &Path, channel: Option<&str>) -> Option<PathBuf> {
+    if let Some(ch) = channel {
+        if ch != "local" {
+            let p = horizon_builds_root(data_dir).join(sanitize_slug(ch));
+            if p.join("horizon-client.exe").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    detect_local_horizon_root().or_else(|| {
+        let dir = horizon_builds_root(data_dir);
+        std::fs::read_dir(dir).ok().and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.join("horizon-client.exe").is_file())
+        })
+    })
+}
+
+fn read_mc_version_from_horizon_root(root: &Path) -> String {
+    if let Ok(txt) = std::fs::read_to_string(root.join("research-lock.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(ver) = v.pointer("/minecraft/version").and_then(|x| x.as_str()) {
+                return ver.to_string();
+            }
+        }
+    }
+    if let Some(dir) = std::fs::read_dir(root.join(".local").join("horizon-client"))
+        .ok()
+        .and_then(|mut rd| rd.find_map(|e| e.ok()))
+    {
+        if let Some(name) = dir.file_name().to_str() {
+            return name.to_string();
+        }
+    }
+    "26.3".to_string()
+}
+
+fn has_prepared_resources(root: &Path, mc_version: &str) -> bool {
+    root.join(".local")
+        .join("horizon-client")
+        .join(mc_version)
+        .join("horizon-resources.json")
+        .is_file()
+        || root
+            .join(".local")
+            .join("horizon-client")
+            .join(mc_version)
+            .join("registries.json")
+            .is_file()
+}
+
+fn find_any_prepared_resources(data_dir: &Path, mc_version: &str) -> Option<PathBuf> {
+    if let Some(local) = detect_local_horizon_root() {
+        let p = local.join(".local").join("horizon-client").join(mc_version);
+        if p.join("horizon-resources.json").is_file() || p.join("registries.json").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(horizon_builds_root(data_dir)) {
+        for ent in rd.flatten() {
+            let p = ent
+                .path()
+                .join(".local")
+                .join("horizon-client")
+                .join(mc_version);
+            if p.join("horizon-resources.json").is_file() || p.join("registries.json").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub async fn fetch_horizon_releases(
+    client: &Client,
+    data_dir: &Path,
+) -> Result<Vec<HorizonBuildInfo>, String> {
+    let mut out = Vec::new();
+
+    // 1. Local built-in Horizon folder
+    if let Some(local_root) = detect_local_horizon_root() {
+        let mc_ver = read_mc_version_from_horizon_root(&local_root);
+        let prepared = has_prepared_resources(&local_root, &mc_ver);
+        out.push(HorizonBuildInfo {
+            id: "local".to_string(),
+            label: format!("Локальный Horizon ({mc_ver})"),
+            channel: "local".to_string(),
+            mc_version: mc_ver,
+            date: "Установлен".to_string(),
+            download_url: None,
+            sha256: None,
+            installed: true,
+            prepared,
+            root_path: Some(local_root.to_string_lossy().to_string()),
+        });
+    }
+
+    // 2. Fetch live Nightly info from dl.playhorizon.dev
+    let nightly_dir = horizon_builds_root(data_dir).join("nightly");
+    let nightly_installed = nightly_dir.join("horizon-client.exe").is_file();
+    let mut nightly_mc = "26.3".to_string();
+    let mut nightly_date = "Новейшая сборка".to_string();
+    let mut nightly_sha = None;
+
+    if let Ok(resp) = client
+        .get("https://dl.playhorizon.dev/nightly/sdk.json")
+        .send()
+        .await
+    {
+        if let Ok(v) = resp.json::<serde_json::Value>().await {
+            if let Some(g) = v.pointer("/build/game").and_then(|x| x.as_str()) {
+                nightly_mc = g.to_string();
+            }
+            if let Some(d) = v.pointer("/build/date").and_then(|x| x.as_str()) {
+                nightly_date = d.to_string();
+            }
+        }
+    }
+    if let Ok(sums) = client
+        .get("https://dl.playhorizon.dev/nightly/SHA256SUMS")
+        .send()
+        .await
+    {
+        if let Ok(txt) = sums.text().await {
+            nightly_sha = parse_sha256sum(&txt, "horizon-windows-x64.zip");
+        }
+    }
+
+    out.push(HorizonBuildInfo {
+        id: "nightly".to_string(),
+        label: format!("Horizon Nightly ({nightly_mc})"),
+        channel: "nightly".to_string(),
+        mc_version: nightly_mc.clone(),
+        date: nightly_date,
+        download_url: Some("https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip".to_string()),
+        sha256: nightly_sha,
+        installed: nightly_installed,
+        prepared: has_prepared_resources(&nightly_dir, &nightly_mc)
+            || find_any_prepared_resources(data_dir, &nightly_mc).is_some(),
+        root_path: if nightly_installed {
+            Some(nightly_dir.to_string_lossy().to_string())
+        } else {
+            None
+        },
+    });
+
+    // 3. Official tagged releases parsed from playhorizon.dev/releases + fallback v0.2.97
+    let mut tags: Vec<String> = vec!["v0.2.97".to_string()];
+    if let Ok(html_resp) = client.get("https://playhorizon.dev/releases").send().await {
+        if let Ok(html) = html_resp.text().await {
+            for seg in html.split("https://dl.playhorizon.dev/").skip(1) {
+                if let Some((tag, rest)) = seg.split_once('/') {
+                    if tag.starts_with('v')
+                        && rest.contains("horizon-windows-x64.zip")
+                        && !tags.contains(&tag.to_string())
+                    {
+                        tags.push(tag.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for tag in tags {
+        let dir = horizon_builds_root(data_dir).join(sanitize_slug(&tag));
+        let installed = dir.join("horizon-client.exe").is_file();
+        let sha = if let Ok(r) = client
+            .get(format!("https://dl.playhorizon.dev/{tag}/SHA256SUMS"))
+            .send()
+            .await
+        {
+            r.text()
+                .await
+                .ok()
+                .and_then(|t| parse_sha256sum(&t, "horizon-windows-x64.zip"))
+        } else {
+            None
+        };
+        out.push(HorizonBuildInfo {
+            id: tag.clone(),
+            label: format!("Horizon Release {tag}"),
+            channel: tag.clone(),
+            mc_version: "26.3".to_string(),
+            date: "Стабильный релиз".to_string(),
+            download_url: Some(format!(
+                "https://dl.playhorizon.dev/{tag}/horizon-windows-x64.zip"
+            )),
+            sha256: sha,
+            installed,
+            prepared: has_prepared_resources(&dir, "26.3")
+                || find_any_prepared_resources(data_dir, "26.3").is_some(),
+            root_path: if installed {
+                Some(dir.to_string_lossy().to_string())
+            } else {
+                None
+            },
+        });
+    }
+
+    Ok(out)
+}
+
+fn parse_sha256sum(text: &str, file: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        if name == file && hash.len() == 64 {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+pub async fn download_and_prepare_horizon(
+    client: &Client,
+    data_dir: &Path,
+    channel: &str,
+    download_url: &str,
+    tx: Option<&Sender<LaunchProgress>>,
+) -> Result<PathBuf, String> {
+    let emit = |msg: String| {
+        if let Some(t) = tx {
+            let _ = t.send(LaunchProgress::Stage(msg));
+        }
+    };
+
+    let dest_root = horizon_builds_root(data_dir).join(sanitize_slug(channel));
+    tokio::fs::create_dir_all(&dest_root)
+        .await
+        .map_err(|e| format!("Не удалось создать папку Horizon: {e}"))?;
+
+    if !dest_root.join("horizon-client.exe").is_file() {
+        emit(format!("Скачивание Horizon ({channel}) с playhorizon.dev..."));
+        let bytes = client
+            .get(download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка загрузки Horizon: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Сервер Horizon вернул ошибку: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения архива Horizon: {e}"))?;
+
+        emit(format!("Распаковка Horizon ({channel})..."));
+        let root_clone = dest_root.clone();
+        tokio::task::spawn_blocking(move || extract_horizon_zip(&bytes, &root_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+
+    let mc_ver = read_mc_version_from_horizon_root(&dest_root);
+    if !has_prepared_resources(&dest_root, &mc_ver) {
+        prepare_horizon_resources_if_needed(client, data_dir, &dest_root, &mc_ver, tx).await?;
+    }
+    Ok(dest_root)
+}
+
+fn extract_horizon_zip(bytes: &[u8], dest_root: &Path) -> Result<(), String> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("Повреждённый ZIP Horizon: {e}"))?;
+
+    // Check if every entry sits under a single root folder (e.g. horizon-windows-x64/)
+    let mut top_prefixes = std::collections::HashSet::new();
+    for i in 0..archive.len() {
+        if let Ok(f) = archive.by_index(i) {
+            if let Some(first) = f.name().split('/').next() {
+                if !first.is_empty() {
+                    top_prefixes.insert(first.to_string());
+                }
+            }
+        }
+    }
+    let strip_prefix = if top_prefixes.len() == 1 {
+        let only = top_prefixes.into_iter().next().unwrap();
+        let has_nested_client = (0..archive.len()).any(|i| {
+            archive
+                .by_index(i)
+                .map(|f| f.name() == format!("{only}/horizon-client.exe"))
+                .unwrap_or(false)
+        });
+        if has_nested_client {
+            Some(format!("{only}/"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let raw_name = entry.name().replace('\\', "/");
+        let rel = match &strip_prefix {
+            Some(pfx) => raw_name.strip_prefix(pfx).unwrap_or(&raw_name),
+            None => &raw_name,
+        };
+        if rel.is_empty() || rel.contains("..") {
+            continue;
+        }
+        let target = dest_root.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_horizon_resources_if_needed(
+    client: &Client,
+    data_dir: &Path,
+    horizon_root: &Path,
+    mc_version: &str,
+    tx: Option<&Sender<LaunchProgress>>,
+) -> Result<(), String> {
+    if has_prepared_resources(horizon_root, mc_version) {
+        return Ok(());
+    }
+
+    // Download Mojang client + server jars cleanly so horizon-prepare works offline/online
+    let emit = |msg: String| {
+        if let Some(t) = tx {
+            let _ = t.send(LaunchProgress::Stage(msg));
+        }
+    };
+    emit(format!("Подготовка игровых данных Minecraft {mc_version} для Horizon..."));
+
+    let (client_jar, server_jar) =
+        crate::minecraft::ensure_vanilla_client_and_server_jars(client, data_dir, mc_version)
+            .await?;
+
+    // Copy client.jar and libraries/manifest into horizon_root/.local/minecraft/<mc_version>
+    // or pass --minecraft-dir and --server-jar to horizon-prepare.exe
+    let prepare_exe = horizon_root.join("horizon-prepare.exe");
+    if !prepare_exe.is_file() {
+        return Ok(());
+    }
+
+    // Ensure expected layout for --minecraft-dir: <mc_dir>/versions/<ver>/<ver>.jar & <ver>.json
+    let _ = client_jar;
+    let javas = discover_java_installations(data_dir);
+    let java_bin_dir = javas
+        .iter()
+        .max_by_key(|j| j.major_version)
+        .and_then(|j| j.path.parent().map(|p| p.to_path_buf()));
+
+    let prep = prepare_exe.clone();
+    let root = horizon_root.to_path_buf();
+    let mc_dir = data_dir.to_path_buf();
+    let srv = server_jar.clone();
+    let tx_clone = tx.cloned();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut cmd = std::process::Command::new(&prep);
+        cmd.current_dir(&root)
+            .arg("--prepare")
+            .arg("--server-jar")
+            .arg(&srv)
+            .arg("--minecraft-dir")
+            .arg(&mc_dir)
+            .arg("--root")
+            .arg(&root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(bin_dir) = java_bin_dir {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{};{}", bin_dir.display(), cur_path));
+        }
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить horizon-prepare: {e}"))?;
+        if let Some(out) = child.stdout.take() {
+            if let Some(ref t) = tx_clone {
+                let t2 = t.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        let _ = t2.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
+                    }
+                });
+            }
+        }
+        if let Some(err) = child.stderr.take() {
+            if let Some(ref t) = tx_clone {
+                let t2 = t.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                        let _ = t2.send(LaunchProgress::Log(format!("[horizon-prepare] {line}")));
+                    }
+                });
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!(
+                "horizon-prepare завершился с кодом {:?}. Убедитесь, что установлена Java 25 (вкладка Настройки).",
+                status.code()
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(())
+}
+
+pub fn load_horizon_extras(inst_dir: &Path) -> HorizonExtrasSettings {
+    let path = inst_dir.join("horizon-extras.txt");
+    let mut s = HorizonExtrasSettings::default();
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        // Fallback: seed from workspace Horizon root if available
+        if let Some(root) = detect_local_horizon_root() {
+            let root_extras = root.join("horizon-extras.txt");
+            if root_extras.is_file() {
+                let _ = std::fs::create_dir_all(inst_dir);
+                let _ = std::fs::copy(&root_extras, &path);
+                if let Ok(seeded) = std::fs::read_to_string(&path) {
+                    return parse_horizon_extras(&seeded);
+                }
+            }
+        }
+        return s;
+    };
+    s = parse_horizon_extras(&txt);
+    s
+}
+
+fn parse_horizon_extras(txt: &str) -> HorizonExtrasSettings {
+    let mut s = HorizonExtrasSettings::default();
+    let mut map = BTreeMap::new();
+    for line in txt.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let b = |k: &str, def: bool| map.get(k).map(|v| v == "true").unwrap_or(def);
+    let u = |k: &str, def: u32| map.get(k).and_then(|v| v.parse().ok()).unwrap_or(def);
+    let st = |k: &str, def: &str| {
+        map.get(k)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| def.to_string())
+    };
+
+    s.fullbright = b("fullbright", s.fullbright);
+    s.dynamic_lights = b("dynamicLights", s.dynamic_lights);
+    s.zoom = b("zoom", s.zoom);
+    s.zoom_level = u("zoomLevel", s.zoom_level);
+    s.zoom_smooth = b("zoomSmooth", s.zoom_smooth);
+    s.fps = b("fps", s.fps);
+    s.fps_corner = st("fpsCorner", &s.fps_corner);
+    s.fps_lows = b("fpsLows", s.fps_lows);
+    s.keystrokes = b("keystrokes", s.keystrokes);
+    s.keystrokes_corner = st("keystrokesCorner", &s.keystrokes_corner);
+    s.keystrokes_cps = b("keystrokesCps", s.keystrokes_cps);
+    s.minimap = b("minimap", s.minimap);
+    s.minimap_corner = st("minimapCorner", &s.minimap_corner);
+    s.minimap_size = u("minimapSize", s.minimap_size);
+    s.minimap_shape = st("minimapShape", &s.minimap_shape);
+    s.minimap_zoom = u("minimapZoom", s.minimap_zoom);
+    s.minimap_rotate = b("minimapRotate", s.minimap_rotate);
+    s.auto_reconnect = b("autoReconnect", s.auto_reconnect);
+    s.mouse_tweaks = b("mouseTweaks", s.mouse_tweaks);
+    s.mouse_tweaks_wheel = b("mouseTweaksWheel", s.mouse_tweaks_wheel);
+    s.sort = b("sort", s.sort);
+    s.discord_presence = b("discordPresence", s.discord_presence);
+    s
+}
+
+pub fn save_horizon_extras(inst_dir: &Path, s: &HorizonExtrasSettings) -> Result<(), String> {
+    std::fs::create_dir_all(inst_dir).map_err(|e| e.to_string())?;
+    let path = inst_dir.join("horizon-extras.txt");
+    let mut existing = BTreeMap::new();
+    if let Ok(txt) = std::fs::read_to_string(&path) {
+        for line in txt.lines() {
+            if let Some((k, v)) = line.trim().split_once(':') {
+                existing.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+
+    let pairs = [
+        ("fullbright", s.fullbright.to_string()),
+        ("dynamicLights", s.dynamic_lights.to_string()),
+        ("zoom", s.zoom.to_string()),
+        ("zoomLevel", s.zoom_level.clamp(2, 16).to_string()),
+        ("zoomSmooth", s.zoom_smooth.to_string()),
+        ("fps", s.fps.to_string()),
+        ("fpsCorner", s.fps_corner.clone()),
+        ("fpsLows", s.fps_lows.to_string()),
+        ("keystrokes", s.keystrokes.to_string()),
+        ("keystrokesCorner", s.keystrokes_corner.clone()),
+        ("keystrokesCps", s.keystrokes_cps.to_string()),
+        ("minimap", s.minimap.to_string()),
+        ("minimapCorner", s.minimap_corner.clone()),
+        ("minimapSize", s.minimap_size.clamp(64, 180).to_string()),
+        ("minimapShape", s.minimap_shape.clone()),
+        ("minimapZoom", s.minimap_zoom.clamp(1, 4).to_string()),
+        ("minimapRotate", s.minimap_rotate.to_string()),
+        ("autoReconnect", s.auto_reconnect.to_string()),
+        ("mouseTweaks", s.mouse_tweaks.to_string()),
+        ("mouseTweaksWheel", s.mouse_tweaks_wheel.to_string()),
+        ("sort", s.sort.to_string()),
+        ("discordPresence", s.discord_presence.to_string()),
+    ];
+    for (k, v) in pairs {
+        existing.insert(k.to_string(), v);
+    }
+
+    let mut content = String::new();
+    for (k, v) in existing {
+        content.push_str(&format!("{k}:{v}\n"));
+    }
+    std::fs::write(&path, content).map_err(|e| format!("Не удалось сохранить horizon-extras.txt: {e}"))
+}
+
+fn load_enabled_hmods_map(inst_dir: &Path) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    let txt_path = inst_dir.join("horizon-mods.txt");
+    if let Ok(txt) = std::fs::read_to_string(txt_path) {
+        for line in txt.lines() {
+            if let Some((k, v)) = line.trim().split_once(':') {
+                let id = k.trim().strip_prefix("mod.").unwrap_or(k.trim());
+                map.insert(id.to_string(), v.trim() == "true");
+            }
+        }
+    }
+    map
+}
+
+fn save_enabled_hmods_map(inst_dir: &Path, map: &BTreeMap<String, bool>) -> Result<(), String> {
+    std::fs::create_dir_all(inst_dir).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    for (id, enabled) in map {
+        out.push_str(&format!("mod.{id}:{enabled}\n"));
+    }
+    std::fs::write(inst_dir.join("horizon-mods.txt"), out).map_err(|e| e.to_string())
+}
+
+pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
+    let mods_dir = inst_dir.join("horizon-mods");
+    let enabled_map = load_enabled_hmods_map(inst_dir);
+    let mut list = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&mods_dir) else {
+        return list;
+    };
+
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() && file_name.ends_with(".hmod") {
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let meta = parse_hmod_zip_manifest(&path).unwrap_or_else(|| {
+                let id = file_name.trim_end_matches(".hmod").to_string();
+                (id.clone(), id, "1.0.0".to_string(), "Пакет Horizon .hmod".to_string(), "content".to_string())
+            });
+            let enabled = *enabled_map.get(&meta.0).unwrap_or(&false);
+            list.push(HorizonModItem {
+                id: meta.0,
+                file_name,
+                name: meta.1,
+                version: meta.2,
+                description: meta.3,
+                kind: meta.4,
+                enabled,
+                size_bytes,
+            });
+        }
+    }
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list
+}
+
+fn parse_hmod_zip_manifest(path: &Path) -> Option<(String, String, String, String, String)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+    let txt = {
+        let mut f = zip.by_name("horizon-mod.toml").ok()?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        s
+    };
+    let val: toml::Value = toml::from_str(&txt).ok()?;
+    let mod_tbl = val.get("mod");
+    let id = val
+        .get("id")
+        .or_else(|| mod_tbl.and_then(|m| m.get("id")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("hmod")
+        .to_string();
+    let name = val
+        .get("name")
+        .or_else(|| mod_tbl.and_then(|m| m.get("name")))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let version = val
+        .get("version")
+        .or_else(|| mod_tbl.and_then(|m| m.get("version")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("1.0.0")
+        .to_string();
+    let desc = val
+        .get("description")
+        .or_else(|| mod_tbl.and_then(|m| m.get("description")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Мод Horizon (.hmod)")
+        .to_string();
+    let kind = if val.get("wasm").is_some() || zip.by_name("mod.wasm").is_ok() {
+        "WASM".to_string()
+    } else if val.get("native").is_some() {
+        "Native".to_string()
+    } else {
+        "Content".to_string()
+    };
+    Some((id, name, version, desc, kind))
+}
+
+pub fn toggle_horizon_hmod(inst_dir: &Path, mod_id: &str, enabled: bool) -> Result<(), String> {
+    let mut map = load_enabled_hmods_map(inst_dir);
+    map.insert(mod_id.to_string(), enabled);
+    save_enabled_hmods_map(inst_dir, &map)
+}
+
+pub fn import_horizon_hmod_files(inst_dir: &Path, files: &[PathBuf]) -> Result<usize, String> {
+    let mods_dir = inst_dir.join("horizon-mods");
+    std::fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+    let mut map = load_enabled_hmods_map(inst_dir);
+    let mut count = 0usize;
+    for src in files {
+        let Some(fname) = src.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.to_lowercase().ends_with(".hmod") {
+            continue;
+        }
+        let dst = mods_dir.join(fname);
+        std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+        let id = parse_hmod_zip_manifest(&dst)
+            .map(|m| m.0)
+            .unwrap_or_else(|| fname.trim_end_matches(".hmod").to_string());
+        map.insert(id, true);
+        count += 1;
+    }
+    save_enabled_hmods_map(inst_dir, &map)?;
+    Ok(count)
+}
+
+pub fn remove_horizon_hmod(inst_dir: &Path, file_name: &str, mod_id: &str) -> Result<(), String> {
+    let path = inst_dir.join("horizon-mods").join(file_name);
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    let mut map = load_enabled_hmods_map(inst_dir);
+    map.remove(mod_id);
+    save_enabled_hmods_map(inst_dir, &map)
+}
+
+pub async fn get_horizon_mods_state(
+    client: &Client,
+    inst_dir: &Path,
+) -> HorizonModsState {
+    let extras = load_horizon_extras(inst_dir);
+    let hmods = scan_horizon_hmods(inst_dir);
+
+    let index_url = std::env::var("HORIZON_MOD_INDEX")
+        .unwrap_or_else(|_| "https://horizon-rust.github.io/horizon-mods/index.json".to_string());
+
+    let mut remote_mods = Vec::new();
+    let mut registry_online = false;
+    let mut registry_note =
+        "Включите встроенные Rust-моды Horizon ниже, установите ресурс-паки/шейдеры или импортируйте .hmod файлы.".to_string();
+
+    if let Ok(resp) = client.get(&index_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                registry_online = true;
+                registry_note = "Подключён онлайн-реестр Horizon (.hmod).".to_string();
+                if let Some(arr) = v.get("mods").and_then(|m| m.as_array()).or_else(|| v.as_array()) {
+                    for item in arr {
+                        let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let download_url = item
+                            .get("url")
+                            .or_else(|| item.get("download_url"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !id.is_empty() && !download_url.is_empty() {
+                            remote_mods.push(HorizonRemoteMod {
+                                id: id.clone(),
+                                name: item.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string(),
+                                version: item.get("version").and_then(|x| x.as_str()).unwrap_or("1.0").to_string(),
+                                description: item.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                kind: item.get("kind").and_then(|x| x.as_str()).unwrap_or("content").to_string(),
+                                author: item.get("author").and_then(|x| x.as_str()).unwrap_or("Horizon Community").to_string(),
+                                download_url,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    HorizonModsState {
+        extras,
+        hmods,
+        registry_online,
+        registry_note,
+        remote_mods,
+    }
+}
+
+pub async fn install_remote_hmod(
+    client: &Client,
+    inst_dir: &Path,
+    mod_id: &str,
+    url: &str,
+) -> Result<(), String> {
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mods_dir = inst_dir.join("horizon-mods");
+    tokio::fs::create_dir_all(&mods_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let file_name = format!("{}.hmod", sanitize_slug(mod_id));
+    tokio::fs::write(mods_dir.join(file_name), &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    toggle_horizon_hmod(inst_dir, mod_id, true)?;
+    Ok(())
+}
+
+/// Launches Horizon (Rust Minecraft) cleanly inside `instance` working folder with prepared resources.
+pub async fn launch_horizon_instance(
+    client: &Client,
+    data_dir: PathBuf,
+    instance: Instance,
+    account: Account,
+    tx: Sender<LaunchProgress>,
+) -> Result<(), String> {
+    let send = |p: LaunchProgress| {
+        let _ = tx.send(p);
+    };
+
+    let channel = instance.horizon_channel.as_deref().unwrap_or("local");
+    let horizon_root = match resolve_horizon_root(&data_dir, Some(channel)) {
+        Some(r) => r,
+        None => {
+            if channel == "nightly" || channel == "v0.2.97" {
+                let url = if channel == "nightly" {
+                    "https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip".to_string()
+                } else {
+                    format!("https://dl.playhorizon.dev/{channel}/horizon-windows-x64.zip")
+                };
+                download_and_prepare_horizon(client, &data_dir, channel, &url, Some(&tx)).await?
+            } else {
+                return Err(
+                    "Horizon (Rust) не найден. Откройте «Сборки → Скачать Horizon» или выберите канал Nightly / v0.2.97.".to_string()
+                );
+            }
+        }
+    };
+
+    let client_exe = horizon_root.join("horizon-client.exe");
+    if !client_exe.is_file() {
+        return Err(format!("Не найден исполняемый файл {}", client_exe.display()));
+    }
+
+    let inst_dir = instance_dir(&data_dir, &instance);
+    tokio::fs::create_dir_all(&inst_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(inst_dir.join("horizon-mods"))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Seed default config/extras from Horizon root if first launch
+    for fname in ["options.txt", "horizon-extras.txt", "horizon-graphics.txt"] {
+        let dst = inst_dir.join(fname);
+        let src = horizon_root.join(fname);
+        if !dst.exists() && src.is_file() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    // Write player name for Horizon offline/nick identification
+    let _ = std::fs::write(
+        inst_dir.join("horizon-player.txt"),
+        format!("name:{}\n", account.username),
+    );
+
+    // Find prepared resources folder
+    let mc_ver = &instance.mc_version;
+    let res_path = {
+        let own = horizon_root
+            .join(".local")
+            .join("horizon-client")
+            .join(mc_ver);
+        if own.join("horizon-resources.json").is_file() || own.join("registries.json").is_file() {
+            Some(own)
+        } else {
+            find_any_prepared_resources(&data_dir, mc_ver)
+        }
+    };
+
+    let res_path = match res_path {
+        Some(p) => p,
+        None => {
+            prepare_horizon_resources_if_needed(
+                client,
+                &data_dir,
+                &horizon_root,
+                mc_ver,
+                Some(&tx),
+            )
+            .await?;
+            horizon_root
+                .join(".local")
+                .join("horizon-client")
+                .join(mc_ver)
+        }
+    };
+
+    send(LaunchProgress::Stage(
+        "Запуск Horizon (Minecraft на Rust)...".to_string(),
+    ));
+    send(LaunchProgress::Log(format!(
+        "[Horizon] Движок: {} | Ресурсы: {} | Игрок: {}",
+        client_exe.display(),
+        res_path.display(),
+        account.username
+    )));
+
+    let mut args = vec![
+        "--resources".to_string(),
+        res_path.to_string_lossy().to_string(),
+        "--name".to_string(),
+        account.username.clone(),
+        "--render-distance".to_string(),
+        instance
+            .horizon_render_distance
+            .unwrap_or(12)
+            .clamp(2, 64)
+            .to_string(),
+    ];
+
+    if let (Some(w), Some(h)) = (instance.window_width, instance.window_height) {
+        args.push("--width".to_string());
+        args.push(w.to_string());
+        args.push("--height".to_string());
+        args.push(h.to_string());
+    }
+    if instance.horizon_creative {
+        args.push("--creative".to_string());
+    }
+    if let Some(ref world) = instance.horizon_world {
+        if !world.trim().is_empty() {
+            args.push("--world".to_string());
+            args.push(world.trim().to_string());
+        }
+    }
+    if let Some(ref server) = instance.auto_server {
+        if !server.trim().is_empty() {
+            args.push("--server".to_string());
+            args.push(server.trim().to_string());
+        }
+    }
+
+    let inst_clone = inst_dir.clone();
+    let tx_clone = tx.clone();
+
+    let status = tokio::task::spawn_blocking(move || -> Result<std::process::ExitStatus, String> {
+        let mut cmd = std::process::Command::new(&client_exe);
+        cmd.current_dir(&inst_clone)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
+
+        if let Some(out) = child.stdout.take() {
+            let t = tx_clone.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    let _ = t.send(LaunchProgress::Log(line));
+                }
+            });
+        }
+        if let Some(err) = child.stderr.take() {
+            let t = tx_clone;
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                    let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
+                }
+            });
+        }
+        child
+            .wait()
+            .map_err(|e| format!("Ошибка процесса Horizon: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи Horizon: {e}"))??;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Horizon завершился с кодом {:?}", status.code()))
+    }
+}
+
+#[allow(dead_code)]
+fn _verify_sha1(path: &Path, expected: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let mut h = Sha1::new();
+    h.update(&bytes);
+    hex::encode(h.finalize()) == expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extras_roundtrip_preserves_settings() {
+        let tmp = std::env::temp_dir().join(format!("skyline-hx-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut s = HorizonExtrasSettings::default();
+        s.fullbright = true;
+        s.minimap = true;
+        s.minimap_shape = "round".to_string();
+        s.zoom_level = 8;
+        save_horizon_extras(&tmp, &s).unwrap();
+        let loaded = load_horizon_extras(&tmp);
+        assert!(loaded.fullbright);
+        assert!(loaded.minimap);
+        assert_eq!(loaded.minimap_shape, "round");
+        assert_eq!(loaded.zoom_level, 8);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

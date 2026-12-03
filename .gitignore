@@ -1,0 +1,13 @@
+node_modules/
+ui/node_modules/
+ui/dist/
+target/
+dist/
+gen/
+*.exe
+*.dll
+*.pdb
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

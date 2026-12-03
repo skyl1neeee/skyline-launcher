@@ -1,0 +1,21 @@
+[package]
+name = "skyline-installer"
+version = "0.3.0"
+edition = "2024"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }

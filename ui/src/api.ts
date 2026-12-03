@@ -1,0 +1,202 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AccountsMutationDto,
+  CoopHostStatus,
+  CoopJoinStatus,
+  CoopStateDto,
+  ElyLoginDto,
+  ExportPackDto,
+  GameEngine,
+  HorizonBuildInfo,
+  HorizonExtrasSettings,
+  HorizonModsState,
+  ImportModsDto,
+  ImportPackDto,
+  InitialStateDto,
+  InstallModResultDto,
+  InstalledMod,
+  JavaInstallation,
+  LauncherConfig,
+  McVersionEntry,
+  ModLoader,
+  ModUpdateInfo,
+  ModrinthSearchResponse,
+  ModrinthVersion,
+  PickedBackgroundDto,
+  ThemeSettings,
+} from "./types";
+
+export const api = {
+  getInitialState: () => invoke<InitialStateDto>("get_initial_state"),
+
+  windowMinimize: () => invoke<void>("window_minimize"),
+  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
+  windowClose: () => invoke<void>("window_close"),
+  openFolder: (path: string) => invoke<void>("open_folder", { path }),
+  openInstanceFolder: (instanceId: string) =>
+    invoke<void>("open_instance_folder", { instanceId }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  saveSettings: (params: {
+    defaultMemoryMb: number;
+    closeOnLaunch: boolean;
+    showSnapshots: boolean;
+    customCursor: boolean;
+    reducedMotion: boolean;
+  }) => invoke<LauncherConfig>("save_settings", params),
+
+  saveTheme: (theme: ThemeSettings) =>
+    invoke<LauncherConfig>("save_theme", { theme }),
+
+  pickBackgroundImage: () =>
+    invoke<PickedBackgroundDto | null>("pick_background_image"),
+
+  pickDataDir: () => invoke<InitialStateDto | null>("pick_data_dir"),
+  pickJavaExe: () => invoke<string | null>("pick_java_exe"),
+
+  createOffline: (username: string) =>
+    invoke<AccountsMutationDto>("create_offline", { username }),
+  loginEly: (login: string, password: string, totpCode: string | null) =>
+    invoke<ElyLoginDto>("login_ely", { login, password, totpCode }),
+  cloudRegister: (username: string, password: string, email: string | null) =>
+    invoke<AccountsMutationDto>("cloud_register", { username, password, email }),
+  cloudLogin: (login: string, password: string) =>
+    invoke<AccountsMutationDto>("cloud_login", { login, password }),
+  selectAccount: (accountId: string) =>
+    invoke<AccountsMutationDto>("select_account", { accountId }),
+  deleteAccount: (accountId: string) =>
+    invoke<AccountsMutationDto>("delete_account", { accountId }),
+  pickAccountAvatar: (accountId: string) =>
+    invoke<AccountsMutationDto | null>("pick_account_avatar", { accountId }),
+  clearAccountAvatar: (accountId: string) =>
+    invoke<AccountsMutationDto>("clear_account_avatar_cmd", { accountId }),
+
+  fetchVersions: () => invoke<McVersionEntry[]>("fetch_versions"),
+  fetchLoaders: (loader: ModLoader, mcVersion: string) =>
+    invoke<string[]>("fetch_loaders", { loader, mcVersion }),
+
+  createInstance: (params: {
+    name: string;
+    mcVersion: string;
+    loader: ModLoader;
+    loaderVersion: string | null;
+    memoryMb: number;
+    engine?: GameEngine;
+    horizonChannel?: string | null;
+  }) => invoke<LauncherConfig>("create_instance", params),
+
+  updateInstance: (params: {
+    id: string;
+    name: string;
+    memoryMb: number;
+    javaPath: string | null;
+    jvmArgs: string;
+    windowWidth: number | null;
+    windowHeight: number | null;
+    horizonChannel?: string | null;
+    horizonRenderDistance?: number | null;
+    horizonCreative?: boolean | null;
+    horizonWorld?: string | null;
+    autoServer?: string | null;
+  }) => invoke<LauncherConfig>("update_instance", params),
+
+  selectInstance: (instanceId: string) =>
+    invoke<LauncherConfig>("select_instance", { instanceId }),
+  deleteInstance: (instanceId: string) =>
+    invoke<LauncherConfig>("delete_instance", { instanceId }),
+
+  rescanJava: () => invoke<JavaInstallation[]>("rescan_java"),
+  installAdoptiumJava: (majorVersion: number) =>
+    invoke<JavaInstallation[]>("install_adoptium_java", { majorVersion }),
+
+  searchMods: (params: {
+    query: string;
+    mcVersion: string;
+    loader: ModLoader;
+    projectType: string;
+    sort: string;
+    offset: number;
+    limit: number;
+  }) => invoke<ModrinthSearchResponse>("search_mods", params),
+
+  getModVersions: (params: {
+    projectId: string;
+    mcVersion: string;
+    loader: ModLoader;
+    projectType: string;
+  }) => invoke<ModrinthVersion[]>("get_mod_versions", params),
+
+  installMod: (params: {
+    instanceId: string;
+    projectId: string;
+    explicitVersionId: string | null;
+    projectType: string;
+  }) => invoke<InstallModResultDto>("install_mod", params),
+
+  listInstalledMods: (instanceId: string) =>
+    invoke<InstalledMod[]>("list_installed_mods", { instanceId }),
+  toggleMod: (instanceId: string, fileName: string) =>
+    invoke<InstalledMod[]>("toggle_mod", { instanceId, fileName }),
+  removeMod: (instanceId: string, fileName: string) =>
+    invoke<InstalledMod[]>("remove_mod", { instanceId, fileName }),
+  pickAndImportMods: (instanceId: string) =>
+    invoke<ImportModsDto>("pick_and_import_mods", { instanceId }),
+  importFromVanillaMods: (instanceId: string) =>
+    invoke<ImportModsDto>("import_from_vanilla_mods", { instanceId }),
+  checkModUpdates: (instanceId: string) =>
+    invoke<Record<string, ModUpdateInfo>>("check_mod_updates", { instanceId }),
+
+  launchInstance: (instanceId: string, serverOverride?: string | null) =>
+    invoke<void>("launch_instance", { instanceId, serverOverride: serverOverride ?? null }),
+
+  // Horizon (Rust Minecraft) & Version Downloader
+  fetchHorizonReleases: () => invoke<HorizonBuildInfo[]>("fetch_horizon_releases_cmd"),
+  downloadHorizonBuild: (channel: string, downloadUrl: string) =>
+    invoke<HorizonBuildInfo[]>("download_horizon_build_cmd", { channel, downloadUrl }),
+  downloadJavaVersionFiles: (instanceId: string) =>
+    invoke<void>("download_java_version_files", { instanceId }),
+  getHorizonMods: (instanceId: string) =>
+    invoke<HorizonModsState>("get_horizon_mods", { instanceId }),
+  saveHorizonExtras: (instanceId: string, extras: HorizonExtrasSettings) =>
+    invoke<HorizonExtrasSettings>("save_horizon_extras_cmd", { instanceId, extras }),
+  toggleHorizonMod: (instanceId: string, modId: string, enabled: boolean) =>
+    invoke<HorizonModsState>("toggle_horizon_mod_cmd", { instanceId, modId, enabled }),
+  pickAndImportHorizonMods: (instanceId: string) =>
+    invoke<HorizonModsState>("pick_and_import_horizon_mods", { instanceId }),
+  removeHorizonMod: (instanceId: string, fileName: string, modId: string) =>
+    invoke<HorizonModsState>("remove_horizon_mod_cmd", { instanceId, fileName, modId }),
+  installHorizonRemoteMod: (instanceId: string, modId: string, downloadUrl: string) =>
+    invoke<HorizonModsState>("install_horizon_remote_mod", { instanceId, modId, downloadUrl }),
+
+  // Import / Export Minecraft Builds
+  exportInstancePack: (instanceId: string, includeWorlds = false) =>
+    invoke<ExportPackDto>("export_instance_pack", { instanceId, includeWorlds }),
+  importInstancePack: () => invoke<ImportPackDto>("import_instance_pack"),
+
+  // Friends & P2P Co-op without VPN/Hamachi
+  addFriend: (nickname: string, note: string, roomCode?: string | null) =>
+    invoke<LauncherConfig>("add_friend", { nickname, note, roomCode: roomCode ?? null }),
+  removeFriend: (friendId: string) =>
+    invoke<LauncherConfig>("remove_friend", { friendId }),
+  toggleFriendFavorite: (friendId: string) =>
+    invoke<LauncherConfig>("toggle_friend_favorite", { friendId }),
+  coopGetState: () => invoke<CoopStateDto>("coop_get_state"),
+  coopProbePorts: () => invoke<number[]>("coop_probe_ports"),
+  coopStartHost: (localPort: number, roomName: string, tryUpnp: boolean) =>
+    invoke<CoopHostStatus>("coop_start_host", { localPort, roomName, tryUpnp }),
+  coopStopHost: () => invoke<CoopStateDto>("coop_stop_host"),
+  coopStartJoin: (roomCode: string, localPort?: number | null) =>
+    invoke<CoopJoinStatus>("coop_start_join", { roomCode, localPort: localPort ?? null }),
+  coopStopJoin: () => invoke<CoopStateDto>("coop_stop_join"),
+};
+
+export function formatDownloads(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+  return `${(bytes / 1024).toFixed(1)} КБ`;
+}

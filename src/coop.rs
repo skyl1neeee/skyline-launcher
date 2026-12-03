@@ -1,0 +1,554 @@
+use base64::Engine as _;
+use igd_next::aio::tokio::search_gateway;
+use igd_next::{PortMappingProtocol, SearchOptions};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncWriteExt, copy};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const SKYLINE_COOP_ALPN: &[u8] = b"skyline/mc-coop/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopTicket {
+    pub v: u8,
+    pub host_nick: String,
+    pub room_name: String,
+    pub endpoint_id: String,
+    pub addrs: Vec<String>,
+    pub relay_url: Option<String>,
+    pub mc_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CoopHostStatus {
+    pub active: bool,
+    pub local_port: u16,
+    pub room_code: Option<String>,
+    pub upnp_addr: Option<String>,
+    pub upnp_note: Option<String>,
+    pub active_peers: usize,
+    pub total_connections: usize,
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CoopJoinStatus {
+    pub active: bool,
+    pub host_nick: String,
+    pub room_name: String,
+    pub local_connect_addr: Option<String>,
+    pub active_streams: usize,
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopStateDto {
+    pub host: CoopHostStatus,
+    pub join: CoopJoinStatus,
+}
+
+pub struct CoopManager {
+    host_status: Arc<Mutex<CoopHostStatus>>,
+    join_status: Arc<Mutex<CoopJoinStatus>>,
+    host_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    join_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    host_running: Arc<AtomicBool>,
+    join_running: Arc<AtomicBool>,
+}
+
+impl Default for CoopManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoopManager {
+    pub fn new() -> Self {
+        Self {
+            host_status: Arc::new(Mutex::new(CoopHostStatus {
+                status_text: "Туннель не запущен".to_string(),
+                ..Default::default()
+            })),
+            join_status: Arc::new(Mutex::new(CoopJoinStatus {
+                status_text: "Нет активного подключения к другу".to_string(),
+                ..Default::default()
+            })),
+            host_stop: Arc::new(Mutex::new(None)),
+            join_stop: Arc::new(Mutex::new(None)),
+            host_running: Arc::new(AtomicBool::new(false)),
+            join_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn snapshot(&self) -> CoopStateDto {
+        let host = self
+            .host_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let join = self
+            .join_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        CoopStateDto { host, join }
+    }
+
+    pub fn stop_host(&self) {
+        if let Ok(mut tx) = self.host_stop.lock() {
+            if let Some(sender) = tx.take() {
+                let _ = sender.send(true);
+            }
+        }
+        self.host_running.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.host_status.lock() {
+            *st = CoopHostStatus {
+                status_text: "Комната закрыта".to_string(),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub fn stop_join(&self) {
+        if let Ok(mut tx) = self.join_stop.lock() {
+            if let Some(sender) = tx.take() {
+                let _ = sender.send(true);
+            }
+        }
+        self.join_running.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.join_status.lock() {
+            *st = CoopJoinStatus {
+                status_text: "Подключение разорвано".to_string(),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub async fn start_host(
+        &self,
+        local_port: u16,
+        room_name: String,
+        host_nick: String,
+        try_upnp: bool,
+    ) -> Result<CoopHostStatus, String> {
+        self.stop_host();
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        if let Ok(mut g) = self.host_stop.lock() {
+            *g = Some(stop_tx);
+        }
+
+        let secret_key = SecretKey::generate();
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret_key)
+            .alpns(vec![SKYLINE_COOP_ALPN.to_vec()])
+            .relay_mode(RelayMode::Default)
+            .bind()
+            .await
+            .map_err(|e| format!("Не удалось поднять P2P-узел Iroh: {e}"))?;
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), endpoint.online()).await;
+        let ep_addr = endpoint.addr();
+        let endpoint_id = endpoint.id().to_string();
+        let addrs: Vec<String> = ep_addr.ip_addrs().map(|a| a.to_string()).collect();
+        let relay_url = ep_addr.relay_urls().next().map(|u| u.to_string());
+
+        let ticket = CoopTicket {
+            v: 1,
+            host_nick: host_nick.clone(),
+            room_name: if room_name.trim().is_empty() {
+                format!("Мир {}", host_nick)
+            } else {
+                room_name.trim().to_string()
+            },
+            endpoint_id,
+            addrs,
+            relay_url,
+            mc_port: local_port,
+        };
+        let encoded_ticket = encode_coop_ticket(&ticket)?;
+
+        let (upnp_addr, upnp_note) = if try_upnp {
+            try_open_upnp_port(local_port).await
+        } else {
+            (None, Some("UPnP отключён — используется P2P-туннель Skyline".to_string()))
+        };
+
+        let status = CoopHostStatus {
+            active: true,
+            local_port,
+            room_code: Some(encoded_ticket),
+            upnp_addr,
+            upnp_note,
+            active_peers: 0,
+            total_connections: 0,
+            status_text: format!("Комната открыта! Друзья могут подключаться к локальному порту {local_port}."),
+        };
+
+        if let Ok(mut st) = self.host_status.lock() {
+            *st = status.clone();
+        }
+        self.host_running.store(true, Ordering::SeqCst);
+
+        let host_status_arc = self.host_status.clone();
+        let running_flag = self.host_running.clone();
+        let active_peers = Arc::new(AtomicUsize::new(0));
+        let total_conns = Arc::new(AtomicUsize::new(0));
+
+        tokio::spawn(async move {
+            let target_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    incoming_opt = endpoint.accept() => {
+                        let Some(incoming) = incoming_opt else {
+                            break;
+                        };
+                        let accepting = match incoming.accept() {
+                            Ok(a) => a,
+                            Err(_) => continue,
+                        };
+                        let st_arc = host_status_arc.clone();
+                        let peers_cnt = active_peers.clone();
+                        let tot_cnt = total_conns.clone();
+                        tokio::spawn(async move {
+                            let Ok(conn) = accepting.await else { return; };
+                            let cur = peers_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                            if let Ok(mut g) = st_arc.lock() {
+                                g.active_peers = cur;
+                            }
+                            loop {
+                                match conn.accept_bi().await {
+                                    Ok((mut send, mut recv)) => {
+                                        let tot = tot_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                                        if let Ok(mut g) = st_arc.lock() {
+                                            g.total_connections = tot;
+                                        }
+                                        tokio::spawn(async move {
+                                            if let Ok(tcp) = TcpStream::connect(target_addr).await {
+                                                let _ = bridge_tcp_and_quic(tcp, &mut send, &mut recv).await;
+                                            }
+                                        });
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let left = peers_cnt.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                            if let Ok(mut g) = st_arc.lock() {
+                                g.active_peers = left;
+                            }
+                        });
+                    }
+                }
+            }
+            running_flag.store(false, Ordering::SeqCst);
+            let _ = endpoint.close().await;
+        });
+
+        Ok(status)
+    }
+
+    pub async fn start_join(
+        &self,
+        room_code: &str,
+        preferred_local_port: Option<u16>,
+    ) -> Result<CoopJoinStatus, String> {
+        self.stop_join();
+        let ticket = decode_coop_ticket(room_code)?;
+        let remote_addr = ticket_to_endpoint_addr(&ticket)?;
+
+        let bind_port = preferred_local_port.unwrap_or(25566);
+        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, bind_port)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .map_err(|e| format!("Не удалось открыть локальный порт туннеля: {e}"))?,
+        };
+        let actual_port = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .port();
+        let local_connect_addr = format!("127.0.0.1:{actual_port}");
+
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![SKYLINE_COOP_ALPN.to_vec()])
+            .relay_mode(RelayMode::Default)
+            .bind()
+            .await
+            .map_err(|e| format!("Не удалось создать клиент P2P Iroh: {e}"))?;
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), endpoint.online()).await;
+        let conn = endpoint
+            .connect(remote_addr.clone(), SKYLINE_COOP_ALPN)
+            .await
+            .map_err(|e| format!("Не удалось подключиться к комнате друга: {e}"))?;
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        if let Ok(mut g) = self.join_stop.lock() {
+            *g = Some(stop_tx);
+        }
+
+        let status = CoopJoinStatus {
+            active: true,
+            host_nick: ticket.host_nick.clone(),
+            room_name: ticket.room_name.clone(),
+            local_connect_addr: Some(local_connect_addr.clone()),
+            active_streams: 0,
+            status_text: format!(
+                "Туннель к {} активен! Заходите в Minecraft на адрес {}",
+                ticket.host_nick, local_connect_addr
+            ),
+        };
+        if let Ok(mut st) = self.join_status.lock() {
+            *st = status.clone();
+        }
+        self.join_running.store(true, Ordering::SeqCst);
+
+        let join_status_arc = self.join_status.clone();
+        let running_flag = self.join_running.clone();
+        let active_streams = Arc::new(AtomicUsize::new(0));
+
+        tokio::spawn(async move {
+            let mut active_conn = conn;
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let Ok((tcp, _)) = accept_res else { break; };
+                        let (mut send, mut recv) = match active_conn.open_bi().await {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                // Try one automatic reconnect if remote endpoint restarted/idle-closed
+                                match endpoint.connect(remote_addr.clone(), SKYLINE_COOP_ALPN).await {
+                                    Ok(new_conn) => {
+                                        active_conn = new_conn;
+                                        match active_conn.open_bi().await {
+                                            Ok(pair) => pair,
+                                            Err(_) => continue,
+                                        }
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
+                        };
+                        let st_arc = join_status_arc.clone();
+                        let streams_cnt = active_streams.clone();
+                        tokio::spawn(async move {
+                            let cur = streams_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                            if let Ok(mut g) = st_arc.lock() {
+                                g.active_streams = cur;
+                            }
+                            let _ = bridge_tcp_and_quic(tcp, &mut send, &mut recv).await;
+                            let left = streams_cnt.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                            if let Ok(mut g) = st_arc.lock() {
+                                g.active_streams = left;
+                            }
+                        });
+                    }
+                }
+            }
+            running_flag.store(false, Ordering::SeqCst);
+            let _ = endpoint.close().await;
+        });
+
+        Ok(status)
+    }
+}
+
+async fn bridge_tcp_and_quic(
+    tcp: TcpStream,
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<(), std::io::Error> {
+    let _ = tcp.set_nodelay(true);
+    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+
+    let up = async {
+        let res = copy(&mut tcp_r, send).await;
+        let _ = send.finish();
+        res
+    };
+    let down = async {
+        let res = copy(recv, &mut tcp_w).await;
+        let _ = tcp_w.shutdown().await;
+        res
+    };
+
+    let (r1, r2) = tokio::join!(up, down);
+    r1.and(r2).map(|_| ())
+}
+
+pub fn encode_coop_ticket(ticket: &CoopTicket) -> Result<String, String> {
+    let json = serde_json::to_vec(ticket).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "SKY1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+    ))
+}
+
+pub fn decode_coop_ticket(raw: &str) -> Result<CoopTicket, String> {
+    let trimmed = raw.trim();
+    let payload = trimmed.strip_prefix("SKY1-").unwrap_or(trimmed);
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload))
+        .map_err(|_| "Неверный формат кода комнаты SKY1-...".to_string())?;
+    serde_json::from_slice::<CoopTicket>(&bytes)
+        .map_err(|_| "Не удалось прочитать данные комнаты друга.".to_string())
+}
+
+fn ticket_to_endpoint_addr(ticket: &CoopTicket) -> Result<EndpointAddr, String> {
+    let eid: EndpointId = ticket
+        .endpoint_id
+        .parse()
+        .map_err(|_| "Некорректный ID узла в коде комнаты.".to_string())?;
+    let mut parts: Vec<TransportAddr> = Vec::new();
+    for a in &ticket.addrs {
+        if let Ok(sock) = a.parse::<SocketAddr>() {
+            parts.push(TransportAddr::Ip(sock));
+        }
+    }
+    if let Some(ref rel) = ticket.relay_url {
+        if let Ok(r) = rel.parse::<RelayUrl>() {
+            parts.push(TransportAddr::Relay(r));
+        }
+    }
+    Ok(EndpointAddr::from_parts(eid, parts))
+}
+
+fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    }
+}
+
+async fn try_open_upnp_port(port: u16) -> (Option<String>, Option<String>) {
+    let Some(local_v4) = detect_local_ipv4() else {
+        return (None, Some("Локальный IPv4 не определён — работает P2P Iroh".to_string()));
+    };
+    let mut opts = SearchOptions::default();
+    opts.timeout = Some(std::time::Duration::from_secs(2));
+    match search_gateway(opts).await {
+        Ok(gw) => {
+            let local_sock = SocketAddr::new(IpAddr::V4(local_v4), port);
+            match gw
+                .add_port(
+                    PortMappingProtocol::TCP,
+                    port,
+                    local_sock,
+                    3600,
+                    "Skyline Launcher Co-op",
+                )
+                .await
+            {
+                Ok(()) => match gw.get_external_ip().await {
+                    Ok(ext_ip) => (
+                        Some(format!("{ext_ip}:{port}")),
+                        Some("UPnP порт автоматически открыт на роутере".to_string()),
+                    ),
+                    Err(_) => (None, Some("UPnP проброс создан, но внешний IP скрыт провайдером".to_string())),
+                },
+                Err(e) => (None, Some(format!("UPnP недоступен ({e}) — работает P2P Iroh"))),
+            }
+        }
+        Err(_) => (None, Some("Роутер не отвечает по UPnP — работает P2P-туннель Iroh".to_string())),
+    }
+}
+
+/// Checks if a local port on 127.0.0.1 (like Minecraft LAN/Horizon server) is accepting TCP connections.
+pub async fn probe_local_minecraft_ports() -> Vec<u16> {
+    let candidates = [25565u16, 25566, 25567, 25568, 25570];
+    let mut open = Vec::new();
+    for p in candidates {
+        if tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            TcpStream::connect((Ipv4Addr::LOCALHOST, p)),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+        {
+            open.push(p);
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn ticket_roundtrip() {
+        let t = CoopTicket {
+            v: 1,
+            host_nick: "Steve".to_string(),
+            room_name: "Skyline World".to_string(),
+            endpoint_id: SecretKey::generate().public().to_string(),
+            addrs: vec!["127.0.0.1:41234".to_string()],
+            relay_url: None,
+            mc_port: 25565,
+        };
+        let code = encode_coop_ticket(&t).unwrap();
+        assert!(code.starts_with("SKY1-"));
+        let decoded = decode_coop_ticket(&code).unwrap();
+        assert_eq!(decoded.host_nick, "Steve");
+        assert_eq!(decoded.mc_port, 25565);
+    }
+
+    #[tokio::test]
+    async fn p2p_iroh_tcp_tunnel_roundtrip() {
+        // Spawn a local TCP echo server pretending to be Minecraft LAN host
+        let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let host_mgr = CoopManager::new();
+        let host_st = host_mgr
+            .start_host(echo_port, "TestRoom".into(), "HostUser".into(), false)
+            .await
+            .unwrap();
+        let room_code = host_st.room_code.unwrap();
+
+        let join_mgr = CoopManager::new();
+        let join_st = join_mgr.start_join(&room_code, Some(0)).await.unwrap();
+        let local_addr = join_st.local_connect_addr.unwrap();
+
+        let mut client = TcpStream::connect(&local_addr).await.unwrap();
+        client.write_all(b"HELLO_MINECRAFT").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HELLO_MINECRAFT");
+
+        join_mgr.stop_join();
+        host_mgr.stop_host();
+    }
+}

@@ -1,0 +1,833 @@
+import { useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  Camera,
+  Check,
+  Cloud,
+  Copy,
+  Dices,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  LogIn,
+  RotateCcw,
+  Shield,
+  Trash2,
+  UserPlus,
+} from "lucide-react";
+import { api } from "../api";
+import type { Account } from "../types";
+import { SpotlightCard } from "../components/SpotlightCard";
+import { MagneticButton } from "../components/MagneticButton";
+import { PixelAvatar } from "../components/PixelAvatar";
+
+const RANDOM_PREFIXES = ["Obsidian", "Jade", "Nether", "Ender", "Vortex", "Astra", "Frost", "Krypton"];
+const RANDOM_SUFFIXES = ["Craft", "Blade", "Fox", "Runner", "Knight", "Core", "Walker", "Pulse"];
+
+interface AccountsPageProps {
+  accounts: Account[];
+  selectedAccountId: string | null;
+  avatarDataUrls: Record<string, string>;
+  onCloudRegister: (username: string, password: string, email: string | null) => Promise<void>;
+  onCloudLogin: (login: string, password: string) => Promise<void>;
+  onCreateOffline: (nick: string) => Promise<void>;
+  onLoginEly: (
+    login: string,
+    pass: string,
+    totp: string | null
+  ) => Promise<{ ok: boolean; needsTwoFactor: boolean; error: string | null }>;
+  onSelectAccount: (id: string) => void;
+  onDeleteAccount: (id: string) => void;
+  onPickAvatar: (id: string) => Promise<void>;
+  onClearAvatar: (id: string) => Promise<void>;
+  onToast: (msg: string, isError?: boolean) => void;
+}
+
+export function AccountsPage({
+  accounts,
+  selectedAccountId,
+  avatarDataUrls,
+  onCloudRegister,
+  onCloudLogin,
+  onCreateOffline,
+  onLoginEly,
+  onSelectAccount,
+  onDeleteAccount,
+  onPickAvatar,
+  onClearAvatar,
+  onToast,
+}: AccountsPageProps) {
+  const [cloudMode, setCloudMode] = useState<"register" | "login">("register");
+  const [cloudUsername, setCloudUsername] = useState("");
+  const [cloudEmail, setCloudEmail] = useState("");
+  const [cloudPassword, setCloudPassword] = useState("");
+  const [cloudConfirm, setCloudConfirm] = useState("");
+  const [showCloudPass, setShowCloudPass] = useState(false);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const [offlineNick, setOfflineNick] = useState("");
+  const [creatingOffline, setCreatingOffline] = useState(false);
+
+  const [elyLogin, setElyLogin] = useState("");
+  const [elyPassword, setElyPassword] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [elyTotp, setElyTotp] = useState("");
+  const [needs2fa, setNeeds2fa] = useState(false);
+  const [elyBusy, setElyBusy] = useState(false);
+  const [elyError, setElyError] = useState<string | null>(null);
+
+  const [avatarBusyId, setAvatarBusyId] = useState<string | null>(null);
+
+  const activeAccount =
+    accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
+
+  const getAvatarSrc = (acc: Account | null): string | null => {
+    if (!acc) return null;
+    return avatarDataUrls[acc.id] || acc.avatar_url || null;
+  };
+
+  const rollNickname = () => {
+    const p = RANDOM_PREFIXES[Math.floor(Math.random() * RANDOM_PREFIXES.length)];
+    const s = RANDOM_SUFFIXES[Math.floor(Math.random() * RANDOM_SUFFIXES.length)];
+    const num = Math.floor(10 + Math.random() * 89);
+    setOfflineNick(`${p}${s}${num}`.slice(0, 16));
+  };
+
+  const handleCloudSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCloudError(null);
+
+    if (cloudMode === "register") {
+      if (cloudPassword.length < 6) {
+        setCloudError("Пароль должен содержать минимум 6 символов.");
+        return;
+      }
+      if (cloudPassword !== cloudConfirm) {
+        setCloudError("Пароли не совпадают.");
+        return;
+      }
+      setCloudBusy(true);
+      try {
+        await onCloudRegister(
+          cloudUsername.trim(),
+          cloudPassword,
+          cloudEmail.trim() ? cloudEmail.trim() : null
+        );
+        setCloudUsername("");
+        setCloudEmail("");
+        setCloudPassword("");
+        setCloudConfirm("");
+      } catch (err) {
+        setCloudError(String(err));
+      } finally {
+        setCloudBusy(false);
+      }
+    } else {
+      if (!cloudUsername.trim() || !cloudPassword) {
+        setCloudError("Введите логин (или e-mail) и пароль.");
+        return;
+      }
+      setCloudBusy(true);
+      try {
+        await onCloudLogin(cloudUsername.trim(), cloudPassword);
+        setCloudUsername("");
+        setCloudPassword("");
+      } catch (err) {
+        setCloudError(String(err));
+      } finally {
+        setCloudBusy(false);
+      }
+    }
+  };
+
+  const handleCreateOffline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingOffline(true);
+    try {
+      await onCreateOffline(offlineNick);
+      setOfflineNick("");
+    } finally {
+      setCreatingOffline(false);
+    }
+  };
+
+  const handleElySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setElyBusy(true);
+    setElyError(null);
+    try {
+      const res = await onLoginEly(
+        elyLogin,
+        elyPassword,
+        elyTotp.trim() ? elyTotp.trim() : null
+      );
+      if (res.ok) {
+        setElyPassword("");
+        setElyTotp("");
+        setNeeds2fa(false);
+      } else {
+        if (res.needsTwoFactor) setNeeds2fa(true);
+        setElyError(res.error);
+      }
+    } finally {
+      setElyBusy(false);
+    }
+  };
+
+  const handlePickAvatar = async (accountId: string) => {
+    setAvatarBusyId(accountId);
+    try {
+      await onPickAvatar(accountId);
+    } finally {
+      setAvatarBusyId(null);
+    }
+  };
+
+  const handleClearAvatar = async (accountId: string) => {
+    setAvatarBusyId(accountId);
+    try {
+      await onClearAvatar(accountId);
+    } finally {
+      setAvatarBusyId(null);
+    }
+  };
+
+  const copyUuid = async (uuid: string) => {
+    try {
+      await navigator.clipboard.writeText(uuid);
+      onToast("UUID скопирован в буфер обмена");
+    } catch {
+      onToast("Не удалось скопировать UUID", true);
+    }
+  };
+
+  const badgeStyle = (kind: Account["kind"]) => {
+    if (kind === "SkylineCloud") {
+      return {
+        color: "#A3FF12",
+        label: "Skyline Cloud",
+        spotlight: "АКТИВНЫЙ SKYLINE CLOUD • СИНХРОНИЗАЦИЯ С SUPABASE БД",
+        bg: "linear-gradient(125deg, rgba(var(--accent-rgb), 0.14), rgba(15,19,30,0.78))",
+      };
+    }
+    if (kind === "ElyBy") {
+      return {
+        color: "#38BDF8",
+        label: "Ely.by",
+        spotlight: "АКТИВНЫЙ ELY.BY ПРОФИЛЬ • AUTHLIB-INJECTOR ВКЛЮЧЁН",
+        bg: "linear-gradient(125deg, rgba(56,189,248,0.12), rgba(15,19,30,0.75))",
+      };
+    }
+    return {
+      color: "#FBBF24",
+      label: "Оффлайн",
+      spotlight: "АКТИВНЫЙ ОФФЛАЙН-ПРОФИЛЬ",
+      bg: "linear-gradient(125deg, rgba(245,158,11,0.12), rgba(15,19,30,0.75))",
+    };
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <div>
+        <div
+          className="font-mono"
+          style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
+        >
+          ИДЕНТИФИКАЦИЯ И ПРОФИЛЬ
+        </div>
+        <h1
+          className="font-display"
+          style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
+        >
+          Аккаунты: Skyline Cloud, Оффлайн и Ely.by
+        </h1>
+      </div>
+
+      {/* Active Account Spotlight + Custom Avatar */}
+      {activeAccount && (
+        <SpotlightCard
+          style={{
+            padding: 18,
+            borderRadius: 20,
+            background: badgeStyle(activeAccount.kind).bg,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 16, minWidth: 0 }}>
+              <PixelAvatar
+                username={activeAccount.username}
+                kind={activeAccount.kind}
+                size={66}
+                avatarSrc={getAvatarSrc(activeAccount)}
+              />
+              <div style={{ minWidth: 0 }}>
+                <div
+                  className="font-mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: badgeStyle(activeAccount.kind).color,
+                  }}
+                >
+                  {badgeStyle(activeAccount.kind).spotlight}
+                </div>
+                <div
+                  className="font-display"
+                  style={{ fontSize: 21, fontWeight: 700, marginTop: 2 }}
+                >
+                  {activeAccount.username}
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 4,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    className="font-mono"
+                    style={{ fontSize: 11.5, color: "var(--text-secondary)" }}
+                  >
+                    UUID: {activeAccount.uuid}
+                  </span>
+                  <button
+                    onClick={() => copyUuid(activeAccount.uuid)}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "var(--text-secondary)",
+                      padding: 2,
+                      display: "inline-flex",
+                    }}
+                    title="Копировать UUID"
+                  >
+                    <Copy size={13} />
+                  </button>
+                  {activeAccount.ely_login && (
+                    <span
+                      className="font-mono"
+                      style={{ fontSize: 11, color: "var(--text-muted)" }}
+                    >
+                      • {activeAccount.ely_login}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <MagneticButton
+                className="studio-btn studio-btn-jade"
+                style={{ padding: "9px 14px", fontSize: 12.5 }}
+                disabled={avatarBusyId === activeAccount.id}
+                onClick={() => handlePickAvatar(activeAccount.id)}
+              >
+                <Camera size={15} />
+                {avatarBusyId === activeAccount.id ? "Загрузка..." : "Сменить аватарку"}
+              </MagneticButton>
+              {getAvatarSrc(activeAccount) && (
+                <button
+                  className="studio-btn"
+                  style={{ padding: "9px 11px", fontSize: 12.5 }}
+                  disabled={avatarBusyId === activeAccount.id}
+                  onClick={() => handleClearAvatar(activeAccount.id)}
+                  title="Сбросить аватарку на пиксельную"
+                >
+                  <RotateCcw size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+        </SpotlightCard>
+      )}
+
+      {/* Primary Cloud Auth Card (Supabase Remote DB) */}
+      <SpotlightCard
+        style={{
+          padding: 20,
+          borderRadius: 20,
+          borderColor: "rgba(var(--accent-rgb), 0.28)",
+          background:
+            "linear-gradient(135deg, rgba(var(--accent-rgb), 0.06), rgba(14, 18, 28, 0.72))",
+        }}
+      >
+        <form onSubmit={handleCloudSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <PixelAvatar
+                username={cloudUsername.trim() || "Skyline"}
+                kind="SkylineCloud"
+                size={44}
+              />
+              <div>
+                <div
+                  className="font-mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: "var(--accent)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <Cloud size={12} /> УДАЛЁННАЯ БД • SUPABASE CLOUD
+                </div>
+                <h2 className="font-display" style={{ margin: "2px 0 0", fontSize: 17 }}>
+                  {cloudMode === "register"
+                    ? "Регистрация в Skyline Cloud"
+                    : "Вход в Skyline Cloud"}
+                </h2>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: "inline-flex",
+                padding: 3,
+                borderRadius: 12,
+                background: "rgba(0, 0, 0, 0.35)",
+                border: "1px solid rgba(255,255,255,0.09)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setCloudMode("register");
+                  setCloudError(null);
+                }}
+                style={{
+                  padding: "6px 14px",
+                  borderRadius: 9,
+                  border: "none",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  background:
+                    cloudMode === "register" ? "rgba(var(--accent-rgb), 0.2)" : "transparent",
+                  color: cloudMode === "register" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                Регистрация
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloudMode("login");
+                  setCloudError(null);
+                }}
+                style={{
+                  padding: "6px 14px",
+                  borderRadius: 9,
+                  border: "none",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  background:
+                    cloudMode === "login" ? "rgba(var(--accent-rgb), 0.2)" : "transparent",
+                  color: cloudMode === "login" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                Вход
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: cloudMode === "register" ? "1fr 1fr" : "1fr 1fr",
+              gap: 12,
+            }}
+          >
+            <div>
+              <input
+                className="studio-input"
+                value={cloudUsername}
+                onChange={(e) => setCloudUsername(e.target.value)}
+                placeholder={
+                  cloudMode === "register"
+                    ? "Никнейм (3–16 лат. символов)"
+                    : "Никнейм или E-mail"
+                }
+                maxLength={cloudMode === "register" ? 16 : 80}
+              />
+            </div>
+
+            {cloudMode === "register" && (
+              <div>
+                <input
+                  className="studio-input"
+                  type="email"
+                  value={cloudEmail}
+                  onChange={(e) => setCloudEmail(e.target.value)}
+                  placeholder="E-mail (необязательно)"
+                />
+              </div>
+            )}
+
+            <div style={{ position: "relative" }}>
+              <input
+                className="studio-input"
+                type={showCloudPass ? "text" : "password"}
+                value={cloudPassword}
+                onChange={(e) => setCloudPassword(e.target.value)}
+                placeholder="Пароль (минимум 6 символов)"
+                style={{ paddingRight: 40 }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowCloudPass((v) => !v)}
+                style={{
+                  position: "absolute",
+                  right: 10,
+                  top: 8,
+                  background: "none",
+                  border: "none",
+                  color: "var(--text-secondary)",
+                  padding: 4,
+                }}
+              >
+                {showCloudPass ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </div>
+
+            {cloudMode === "register" && (
+              <div>
+                <input
+                  className="studio-input"
+                  type={showCloudPass ? "text" : "password"}
+                  value={cloudConfirm}
+                  onChange={(e) => setCloudConfirm(e.target.value)}
+                  placeholder="Повторите пароль"
+                />
+              </div>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ fontSize: 12, color: cloudError ? "#FDA4AF" : "var(--text-secondary)" }}>
+              {cloudError
+                ? cloudError
+                : "Никнейм, UUID и загруженная аватарка сохраняются в облачной базе и подгружаются на любом ПК."}
+            </div>
+
+            <MagneticButton
+              type="submit"
+              disabled={cloudBusy}
+              className="studio-btn studio-btn-jade"
+              style={{ padding: "10px 20px", minWidth: 200 }}
+            >
+              {cloudMode === "register" ? <UserPlus size={15} /> : <LogIn size={15} />}
+              {cloudBusy
+                ? "Подключение..."
+                : cloudMode === "register"
+                ? "Зарегистрироваться"
+                : "Войти по паролю"}
+            </MagneticButton>
+          </div>
+        </form>
+      </SpotlightCard>
+
+      {/* Secondary Auth Forms: Offline & Ely.by */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+        {/* Create Offline Account */}
+        <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
+          <form onSubmit={handleCreateOffline} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div>
+                <div className="font-mono" style={{ fontSize: 10.5, color: "#FBBF24" }}>
+                  ЛОКАЛЬНЫЙ ПРОФИЛЬ
+                </div>
+                <h2 className="font-display" style={{ margin: "2px 0 0", fontSize: 16 }}>
+                  Создать оффлайн-аккаунт
+                </h2>
+              </div>
+              <PixelAvatar
+                username={offlineNick.trim() || "Steve"}
+                kind="Offline"
+                size={42}
+              />
+            </div>
+
+            <div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="studio-input"
+                  value={offlineNick}
+                  onChange={(e) => setOfflineNick(e.target.value)}
+                  placeholder="Никнейм (3–16 лат. символов)"
+                  maxLength={16}
+                />
+                <button
+                  type="button"
+                  className="studio-btn"
+                  onClick={rollNickname}
+                  title="Сгенерировать случайный ник"
+                >
+                  <Dices size={16} />
+                </button>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 6 }}>
+                Работает без интернета; поддерживается загрузка локальной аватарки.
+              </div>
+            </div>
+
+            <MagneticButton
+              type="submit"
+              disabled={creatingOffline}
+              className="studio-btn studio-btn-amber"
+              style={{ width: "100%", padding: "11px 16px" }}
+            >
+              <UserPlus size={15} />
+              {creatingOffline ? "Создание..." : "Создать оффлайн-аккаунт"}
+            </MagneticButton>
+          </form>
+        </SpotlightCard>
+
+        {/* Login via Ely.by */}
+        <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
+          <form onSubmit={handleElySubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div>
+                <div className="font-mono" style={{ fontSize: 10.5, color: "#38BDF8" }}>
+                  СКИНЫ, ПЛАЩИ И СЕРВЕРЫ
+                </div>
+                <h2 className="font-display" style={{ margin: "2px 0 0", fontSize: 16 }}>
+                  Войти через Ely.by
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="studio-btn"
+                style={{ padding: "5px 10px", fontSize: 11.5 }}
+                onClick={() => api.openExternalUrl("https://account.ely.by/register")}
+              >
+                Регистрация
+                <ExternalLink size={12} />
+              </button>
+            </div>
+
+            <input
+              className="studio-input"
+              value={elyLogin}
+              onChange={(e) => setElyLogin(e.target.value)}
+              placeholder="Email или логин Ely.by"
+            />
+
+            <div style={{ position: "relative" }}>
+              <input
+                className="studio-input"
+                type={showPass ? "text" : "password"}
+                value={elyPassword}
+                onChange={(e) => setElyPassword(e.target.value)}
+                placeholder="Пароль Ely.by"
+                style={{ paddingRight: 42 }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPass((v) => !v)}
+                style={{
+                  position: "absolute",
+                  right: 10,
+                  top: 8,
+                  background: "none",
+                  border: "none",
+                  color: "var(--text-secondary)",
+                  padding: 4,
+                }}
+              >
+                {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </div>
+
+            <AnimatePresence>
+              {(needs2fa || elyTotp) && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: "auto" }}
+                  exit={{ opacity: 0, height: 0 }}
+                >
+                  <input
+                    className="studio-input"
+                    value={elyTotp}
+                    onChange={(e) => setElyTotp(e.target.value)}
+                    placeholder="Код 2FA (6 цифр из аутентификатора)"
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {!needs2fa && !elyTotp && (
+              <button
+                type="button"
+                onClick={() => setNeeds2fa(true)}
+                style={{
+                  alignSelf: "flex-start",
+                  background: "none",
+                  border: "none",
+                  color: "var(--text-secondary)",
+                  fontSize: 11.5,
+                  padding: 0,
+                }}
+              >
+                + Ввести код 2FA (если включён)
+              </button>
+            )}
+
+            {elyError && (
+              <div style={{ fontSize: 12, color: "#FDA4AF" }}>{elyError}</div>
+            )}
+
+            <MagneticButton
+              type="submit"
+              disabled={elyBusy}
+              className="studio-btn studio-btn-cobalt"
+              style={{ width: "100%", padding: "11px 16px" }}
+            >
+              <Shield size={15} />
+              {elyBusy ? "Авторизация..." : "Войти через Ely.by"}
+            </MagneticButton>
+          </form>
+        </SpotlightCard>
+      </div>
+
+      {/* Saved Accounts List */}
+      <div>
+        <div
+          className="font-mono"
+          style={{ fontSize: 10.5, letterSpacing: "0.12em", color: "var(--text-muted)", marginBottom: 10 }}
+        >
+          СОХРАНЁННЫЕ АККАУНТЫ ({accounts.length})
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(305px, 1fr))",
+            gap: 12,
+          }}
+        >
+          {accounts.map((acc) => {
+            const active = acc.id === activeAccount?.id;
+            const meta = badgeStyle(acc.kind);
+            const av = getAvatarSrc(acc);
+            return (
+              <SpotlightCard
+                key={acc.id}
+                style={{
+                  padding: 14,
+                  borderRadius: 16,
+                  borderColor: active
+                    ? "rgba(var(--accent-rgb), 0.55)"
+                    : "rgba(255,255,255,0.08)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                    <PixelAvatar
+                      username={acc.username}
+                      kind={acc.kind}
+                      size={44}
+                      avatarSrc={av}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: 14,
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {acc.username}
+                      </div>
+                      <div
+                        className="font-mono"
+                        style={{
+                          fontSize: 10.5,
+                          color: meta.color,
+                        }}
+                      >
+                        {meta.label}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <button
+                      className="studio-btn"
+                      style={{ padding: "6px 8px" }}
+                      disabled={avatarBusyId === acc.id}
+                      onClick={() => handlePickAvatar(acc.id)}
+                      title="Загрузить свою аватарку"
+                    >
+                      <Camera size={13} />
+                    </button>
+                    {active ? (
+                      <span
+                        className="font-mono"
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--accent)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          padding: "0 4px",
+                        }}
+                      >
+                        <Check size={13} /> Активен
+                      </span>
+                    ) : (
+                      <button
+                        className="studio-btn"
+                        style={{ padding: "6px 10px", fontSize: 12 }}
+                        onClick={() => onSelectAccount(acc.id)}
+                      >
+                        Выбрать
+                      </button>
+                    )}
+                    <button
+                      className="studio-btn studio-btn-danger"
+                      style={{ padding: "6px 8px" }}
+                      onClick={() => onDeleteAccount(acc.id)}
+                      title="Удалить"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+              </SpotlightCard>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

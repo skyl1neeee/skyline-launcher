@@ -1,0 +1,1725 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod auth;
+mod cloud_auth;
+mod config;
+mod coop;
+mod horizon;
+mod java;
+mod minecraft;
+mod models;
+mod modpacks;
+mod mods;
+
+use auth::{
+    create_offline_account, ely_authenticate, ely_invalidate, ely_validate_or_refresh, AuthError,
+};
+use cloud_auth::{
+    clear_account_avatar as cloud_clear_avatar, cloud_login as supa_login,
+    cloud_refresh_session as supa_refresh, cloud_register as supa_register,
+    collect_avatar_data_urls, set_account_avatar as cloud_set_avatar,
+};
+use config::{
+    create_instance_record, instance_dir, instance_mods_dir, load_config, open_in_explorer,
+    save_config,
+};
+use coop::{probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager, CoopStateDto};
+use futures::stream::{FuturesUnordered, StreamExt};
+use horizon::{
+    download_and_prepare_horizon, fetch_horizon_releases, get_horizon_mods_state,
+    import_horizon_hmod_files, install_remote_hmod, launch_horizon_instance,
+    remove_horizon_hmod, save_horizon_extras, toggle_horizon_hmod, HorizonBuildInfo,
+    HorizonExtrasSettings, HorizonModsState,
+};
+use java::{discover_java_installations, download_adoptium_jre};
+use minecraft::{
+    download_instance_files, fetch_loader_versions, fetch_mc_versions, prepare_and_launch,
+    McVersionEntry,
+};
+use models::{
+    Account, AccountKind, FriendEntry, GameEngine, InstalledMod, JavaInstallation,
+    LaunchProgress, LauncherConfig, ModLoader, ThemeSettings,
+};
+use mods::{
+    default_vanilla_mods_dir, delete_mod, get_project_versions, import_local_mods,
+    install_modrinth_project, scan_installed_mods, search_modrinth, toggle_mod_enabled,
+    ModrinthProjectType, ModrinthSearchResponse, ModrinthSort, ModrinthVersion,
+};
+use reqwest::Client;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use tauri::{Emitter, State};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct AppState {
+    http: Client,
+    config: Arc<Mutex<LauncherConfig>>,
+    is_launching: Arc<AtomicBool>,
+    coop: Arc<CoopManager>,
+}
+
+#[derive(Serialize)]
+struct InitialStateDto {
+    config: LauncherConfig,
+    java_installations: Vec<JavaInstallation>,
+    vanilla_mods_dir: Option<String>,
+    is_launching: bool,
+    initial_tab: Option<String>,
+    custom_bg_data_url: Option<String>,
+    horizon_local_available: bool,
+    horizon_local_mc_version: Option<String>,
+    coop_state: CoopStateDto,
+    avatar_data_urls: HashMap<String, String>,
+}
+
+fn build_initial_state_dto(
+    cfg: LauncherConfig,
+    state: &AppState,
+    initial_tab: Option<String>,
+) -> InitialStateDto {
+    let java_installations = discover_java_installations(&cfg.data_dir);
+    let vanilla_mods_dir = default_vanilla_mods_dir().map(|p| p.display().to_string());
+    let is_launching = state.is_launching.load(Ordering::Relaxed);
+    let custom_bg_data_url = cfg
+        .theme
+        .custom_bg_path
+        .as_deref()
+        .and_then(|p| encode_image_data_url(std::path::Path::new(p)));
+    let horizon_root = horizon::detect_local_horizon_root();
+    let horizon_local_available = horizon_root.is_some();
+    let horizon_local_mc_version = horizon_root.as_ref().map(|r| {
+        std::fs::read_to_string(r.join("research-lock.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.pointer("/minecraft/version").and_then(|x| x.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "26.3".to_string())
+    });
+    let coop_state = state.coop.snapshot();
+    let avatar_data_urls = collect_avatar_data_urls(&cfg.accounts);
+
+    InitialStateDto {
+        config: cfg,
+        java_installations,
+        vanilla_mods_dir,
+        is_launching,
+        initial_tab,
+        custom_bg_data_url,
+        horizon_local_available,
+        horizon_local_mc_version,
+        coop_state,
+        avatar_data_urls,
+    }
+}
+
+fn encode_image_data_url(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    };
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+#[derive(Serialize)]
+struct AccountsMutationDto {
+    config: LauncherConfig,
+    avatar_data_urls: HashMap<String, String>,
+}
+
+fn accounts_mutation_dto(cfg: &LauncherConfig) -> AccountsMutationDto {
+    AccountsMutationDto {
+        avatar_data_urls: collect_avatar_data_urls(&cfg.accounts),
+        config: cfg.clone(),
+    }
+}
+
+#[derive(Serialize)]
+struct ElyLoginDto {
+    ok: bool,
+    needs_two_factor: bool,
+    error: Option<String>,
+    config: Option<LauncherConfig>,
+    avatar_data_urls: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct InstallModResultDto {
+    installed_files: Vec<String>,
+    installed_mods: Vec<InstalledMod>,
+}
+
+#[derive(Serialize)]
+struct ImportModsDto {
+    imported_count: usize,
+    installed_mods: Vec<InstalledMod>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LaunchEventDto {
+    Stage {
+        stage: String,
+    },
+    Progress {
+        label: String,
+        current: usize,
+        total: usize,
+    },
+    Log {
+        line: String,
+    },
+    Finished {
+        ok: bool,
+        message: String,
+    },
+}
+
+fn find_instance(cfg: &LauncherConfig, instance_id: &str) -> Result<models::Instance, String> {
+    cfg.instances
+        .iter()
+        .find(|i| i.id == instance_id)
+        .cloned()
+        .ok_or_else(|| "Выбранный профиль не найден.".to_string())
+}
+
+#[tauri::command]
+fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки конфигурации".to_string())?
+        .clone();
+    let initial_tab = std::env::args()
+        .skip_while(|a| a != "--tab")
+        .nth(1);
+    Ok(build_initial_state_dto(cfg, &state, initial_tab))
+}
+
+#[tauri::command]
+fn window_minimize(window: tauri::Window) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::Window) -> Result<bool, String> {
+    let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn window_close(window: tauri::Window) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    open_in_explorer(std::path::Path::new(&path));
+    Ok(())
+}
+
+#[tauri::command]
+fn open_instance_folder(state: State<'_, AppState>, instance_id: String) -> Result<(), String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let inst = find_instance(&cfg, &instance_id)?;
+    let dir = instance_dir(&cfg.data_dir, &inst);
+    open_in_explorer(&dir);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Недопустимый URL.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &url]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_settings(
+    state: State<'_, AppState>,
+    default_memory_mb: u32,
+    close_on_launch: bool,
+    show_snapshots: bool,
+    custom_cursor: bool,
+    reduced_motion: bool,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.default_memory_mb = default_memory_mb.clamp(1024, 32768);
+    cfg.close_on_launch = close_on_launch;
+    cfg.show_snapshots = show_snapshots;
+    cfg.custom_cursor = custom_cursor;
+    cfg.reduced_motion = reduced_motion;
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn pick_data_dir(state: State<'_, AppState>) -> Result<Option<InitialStateDto>, String> {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(dir) = picked else {
+        return Ok(None);
+    };
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.data_dir = dir;
+    save_config(&cfg)?;
+    let cfg_clone = cfg.clone();
+    drop(cfg);
+    Ok(Some(build_initial_state_dto(cfg_clone, &state, None)))
+}
+
+#[tauri::command]
+fn save_theme(state: State<'_, AppState>, theme: ThemeSettings) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.theme = theme;
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[derive(Serialize)]
+struct PickedBackgroundDto {
+    config: LauncherConfig,
+    data_url: String,
+}
+
+#[tauri::command]
+async fn pick_background_image(
+    state: State<'_, AppState>,
+) -> Result<Option<PickedBackgroundDto>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(src) = picked else {
+        return Ok(None);
+    };
+
+    let data_dir = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        cfg.data_dir.clone()
+    };
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+    let dest = data_dir.join(format!("custom-backdrop.{ext}"));
+    let _ = std::fs::create_dir_all(&data_dir);
+    std::fs::copy(&src, &dest).map_err(|e| format!("Не удалось скопировать фон: {e}"))?;
+
+    let data_url = encode_image_data_url(&dest)
+        .ok_or_else(|| "Не удалось прочитать изображение.".to_string())?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.theme.custom_bg_path = Some(dest.display().to_string());
+    cfg.theme.backdrop_style = "custom-image".to_string();
+    save_config(&cfg)?;
+
+    Ok(Some(PickedBackgroundDto {
+        config: cfg.clone(),
+        data_url,
+    }))
+}
+
+#[tauri::command]
+async fn pick_java_exe() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Java Executable", &["exe"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+fn create_offline(
+    state: State<'_, AppState>,
+    username: String,
+) -> Result<AccountsMutationDto, String> {
+    let acc = create_offline_account(&username)?;
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let id = acc.id.clone();
+    cfg.accounts.push(acc);
+    cfg.selected_account_id = Some(id);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+async fn login_ely(
+    state: State<'_, AppState>,
+    login: String,
+    password: String,
+    totp_code: Option<String>,
+) -> Result<ElyLoginDto, String> {
+    let client = state.http.clone();
+    match ely_authenticate(&client, &login, &password, totp_code.as_deref(), None).await {
+        Ok(mut acc) => {
+            let mut cfg = state
+                .config
+                .lock()
+                .map_err(|_| "Ошибка блокировки".to_string())?;
+            if let Some(prev) = cfg
+                .accounts
+                .iter()
+                .find(|a| a.kind == AccountKind::ElyBy && a.uuid == acc.uuid)
+            {
+                acc.avatar_path = prev.avatar_path.clone();
+            }
+            cfg.accounts
+                .retain(|a| !(a.kind == AccountKind::ElyBy && a.uuid == acc.uuid));
+            let id = acc.id.clone();
+            cfg.accounts.push(acc);
+            cfg.selected_account_id = Some(id);
+            save_config(&cfg)?;
+            Ok(ElyLoginDto {
+                ok: true,
+                needs_two_factor: false,
+                error: None,
+                avatar_data_urls: Some(collect_avatar_data_urls(&cfg.accounts)),
+                config: Some(cfg.clone()),
+            })
+        }
+        Err(AuthError::TwoFactorRequired) => Ok(ElyLoginDto {
+            ok: false,
+            needs_two_factor: true,
+            error: Some(AuthError::TwoFactorRequired.to_string()),
+            config: None,
+            avatar_data_urls: None,
+        }),
+        Err(e) => Ok(ElyLoginDto {
+            ok: false,
+            needs_two_factor: false,
+            error: Some(e.to_string()),
+            config: None,
+            avatar_data_urls: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn cloud_register(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+    email: Option<String>,
+) -> Result<AccountsMutationDto, String> {
+    let client = state.http.clone();
+    let acc = supa_register(&client, &username, &password, email.as_deref()).await?;
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.accounts.retain(|a| {
+        !(a.kind == AccountKind::SkylineCloud && a.remote_user_id == acc.remote_user_id)
+    });
+    let id = acc.id.clone();
+    cfg.accounts.push(acc);
+    cfg.selected_account_id = Some(id);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+async fn cloud_login(
+    state: State<'_, AppState>,
+    login: String,
+    password: String,
+) -> Result<AccountsMutationDto, String> {
+    let (client, data_dir) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (state.http.clone(), cfg.data_dir.clone())
+    };
+    let acc = supa_login(&client, &data_dir, &login, &password).await?;
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.accounts.retain(|a| {
+        !(a.kind == AccountKind::SkylineCloud && a.remote_user_id == acc.remote_user_id)
+    });
+    let id = acc.id.clone();
+    cfg.accounts.push(acc);
+    cfg.selected_account_id = Some(id);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+fn select_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<AccountsMutationDto, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if !cfg.accounts.iter().any(|a| a.id == account_id) {
+        return Err("Аккаунт не найден.".to_string());
+    }
+    cfg.selected_account_id = Some(account_id);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+async fn delete_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<AccountsMutationDto, String> {
+    let removed: Option<Account>;
+    let dto: AccountsMutationDto;
+    {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        removed = cfg.accounts.iter().find(|a| a.id == account_id).cloned();
+        cfg.accounts.retain(|a| a.id != account_id);
+        if cfg.selected_account_id.as_deref() == Some(&account_id) {
+            cfg.selected_account_id = cfg.accounts.first().map(|a| a.id.clone());
+        }
+        save_config(&cfg)?;
+        dto = accounts_mutation_dto(&cfg);
+    }
+    if let Some(acc) = removed {
+        if let Some(ref p) = acc.avatar_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if acc.kind == AccountKind::ElyBy {
+            let client = state.http.clone();
+            tokio::spawn(async move {
+                ely_invalidate(&client, &acc).await;
+            });
+        }
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn pick_account_avatar(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<AccountsMutationDto>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Изображения (*.png, *.jpg, *.webp)", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(src) = picked else {
+        return Ok(None);
+    };
+
+    let (client, data_dir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), cfg.data_dir.clone(), found)
+    };
+
+    cloud_set_avatar(&client, &data_dir, &mut acc, &src).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(Some(accounts_mutation_dto(&cfg)))
+}
+
+#[tauri::command]
+async fn clear_account_avatar_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<AccountsMutationDto, String> {
+    let (client, data_dir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), cfg.data_dir.clone(), found)
+    };
+
+    cloud_clear_avatar(&client, &data_dir, &mut acc).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+async fn fetch_versions(state: State<'_, AppState>) -> Result<Vec<McVersionEntry>, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+    fetch_mc_versions(&state.http, &data_dir).await
+}
+
+#[tauri::command]
+async fn fetch_loaders(
+    state: State<'_, AppState>,
+    loader: ModLoader,
+    mc_version: String,
+) -> Result<Vec<String>, String> {
+    fetch_loader_versions(&state.http, loader, &mc_version).await
+}
+
+#[tauri::command]
+fn create_instance(
+    state: State<'_, AppState>,
+    name: String,
+    mc_version: String,
+    loader: ModLoader,
+    loader_version: Option<String>,
+    memory_mb: u32,
+    engine: Option<GameEngine>,
+    horizon_channel: Option<String>,
+) -> Result<LauncherConfig, String> {
+    let eng = engine.unwrap_or(GameEngine::Java);
+    let inst = create_instance_record(
+        name,
+        mc_version,
+        loader,
+        loader_version,
+        memory_mb,
+        eng,
+        horizon_channel,
+    );
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let id = inst.id.clone();
+    cfg.instances.push(inst);
+    cfg.selected_instance_id = Some(id);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn update_instance(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    memory_mb: u32,
+    java_path: Option<String>,
+    jvm_args: String,
+    window_width: Option<u32>,
+    window_height: Option<u32>,
+    horizon_channel: Option<String>,
+    horizon_render_distance: Option<u32>,
+    horizon_creative: Option<bool>,
+    horizon_world: Option<String>,
+    auto_server: Option<String>,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let inst = cfg
+        .instances
+        .iter_mut()
+        .find(|i| i.id == id)
+        .ok_or_else(|| "Профиль не найден.".to_string())?;
+    if !name.trim().is_empty() {
+        inst.name = name.trim().to_string();
+    }
+    inst.memory_mb = memory_mb.clamp(512, 32768);
+    inst.java_path = java_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    inst.jvm_args = jvm_args.trim().to_string();
+    inst.window_width = window_width;
+    inst.window_height = window_height;
+    if horizon_channel.is_some() {
+        inst.horizon_channel = horizon_channel.filter(|s| !s.trim().is_empty());
+    }
+    if horizon_render_distance.is_some() {
+        inst.horizon_render_distance = horizon_render_distance.map(|d| d.clamp(2, 64));
+    }
+    if let Some(hc) = horizon_creative {
+        inst.horizon_creative = hc;
+    }
+    if horizon_world.is_some() {
+        inst.horizon_world = horizon_world
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if auto_server.is_some() {
+        inst.auto_server = auto_server
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn select_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if !cfg.instances.iter().any(|i| i.id == instance_id) {
+        return Err("Профиль не найден.".to_string());
+    }
+    cfg.selected_instance_id = Some(instance_id);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn delete_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if cfg.instances.len() <= 1 {
+        return Err("Нельзя удалить единственный профиль.".to_string());
+    }
+    cfg.instances.retain(|i| i.id != instance_id);
+    if cfg.selected_instance_id.as_deref() == Some(&instance_id) {
+        cfg.selected_instance_id = cfg.instances.first().map(|i| i.id.clone());
+    }
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn rescan_java(state: State<'_, AppState>) -> Result<Vec<JavaInstallation>, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+    Ok(discover_java_installations(&data_dir))
+}
+
+#[tauri::command]
+async fn install_adoptium_java(
+    state: State<'_, AppState>,
+    major_version: u32,
+) -> Result<Vec<JavaInstallation>, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+    download_adoptium_jre(&state.http, &data_dir, major_version).await?;
+    Ok(discover_java_installations(&data_dir))
+}
+
+#[tauri::command]
+async fn search_mods(
+    state: State<'_, AppState>,
+    query: String,
+    mc_version: String,
+    loader: ModLoader,
+    project_type: String,
+    sort: String,
+    offset: usize,
+    limit: usize,
+) -> Result<ModrinthSearchResponse, String> {
+    search_modrinth(
+        &state.http,
+        &query,
+        &mc_version,
+        loader,
+        ModrinthProjectType::from_slug(&project_type),
+        ModrinthSort::from_slug(&sort),
+        offset,
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_mod_versions(
+    state: State<'_, AppState>,
+    project_id: String,
+    mc_version: String,
+    loader: ModLoader,
+    project_type: String,
+) -> Result<Vec<ModrinthVersion>, String> {
+    get_project_versions(
+        &state.http,
+        &project_id,
+        &mc_version,
+        loader,
+        ModrinthProjectType::from_slug(&project_type),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn install_mod(
+    state: State<'_, AppState>,
+    instance_id: String,
+    project_id: String,
+    explicit_version_id: Option<String>,
+    project_type: String,
+) -> Result<InstallModResultDto, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+
+    let pt = ModrinthProjectType::from_slug(&project_type);
+    let target_dir = instance_dir(&data_dir, &inst).join(pt.target_subdir());
+    let installed_files = install_modrinth_project(
+        &state.http,
+        &project_id,
+        explicit_version_id.as_deref(),
+        &inst.mc_version,
+        inst.loader,
+        pt,
+        &target_dir,
+    )
+    .await?;
+
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let installed_mods = scan_installed_mods(&mods_dir);
+    Ok(InstallModResultDto {
+        installed_files,
+        installed_mods,
+    })
+}
+
+#[tauri::command]
+fn list_installed_mods(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Vec<InstalledMod>, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    Ok(scan_installed_mods(&mods_dir))
+}
+
+#[tauri::command]
+fn toggle_mod(
+    state: State<'_, AppState>,
+    instance_id: String,
+    file_name: String,
+) -> Result<Vec<InstalledMod>, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let list = scan_installed_mods(&mods_dir);
+    let entry = list
+        .iter()
+        .find(|m| m.file_name == file_name)
+        .ok_or_else(|| "Файл мода не найден.".to_string())?;
+    toggle_mod_enabled(entry)?;
+    Ok(scan_installed_mods(&mods_dir))
+}
+
+#[tauri::command]
+fn remove_mod(
+    state: State<'_, AppState>,
+    instance_id: String,
+    file_name: String,
+) -> Result<Vec<InstalledMod>, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let list = scan_installed_mods(&mods_dir);
+    let entry = list
+        .iter()
+        .find(|m| m.file_name == file_name)
+        .ok_or_else(|| "Файл мода не найден.".to_string())?;
+    delete_mod(entry)?;
+    Ok(scan_installed_mods(&mods_dir))
+}
+
+#[tauri::command]
+async fn pick_and_import_mods(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<ImportModsDto, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let files = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Minecraft Mods (*.jar)", &["jar"])
+            .pick_files()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let Some(paths) = files else {
+        return Ok(ImportModsDto {
+            imported_count: 0,
+            installed_mods: scan_installed_mods(&mods_dir),
+        });
+    };
+    let imported_count = import_local_mods(&paths, &mods_dir)?;
+    Ok(ImportModsDto {
+        imported_count,
+        installed_mods: scan_installed_mods(&mods_dir),
+    })
+}
+
+#[tauri::command]
+fn import_from_vanilla_mods(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<ImportModsDto, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let vanilla_dir = default_vanilla_mods_dir()
+        .ok_or_else(|| "Папка .minecraft/mods не найдена.".to_string())?;
+    let jars: Vec<PathBuf> = std::fs::read_dir(&vanilla_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("jar"))
+        .collect();
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let imported_count = import_local_mods(&jars, &mods_dir)?;
+    Ok(ImportModsDto {
+        imported_count,
+        installed_mods: scan_installed_mods(&mods_dir),
+    })
+}
+
+#[derive(Serialize)]
+struct ModUpdateInfo {
+    latest_version_id: String,
+    latest_version_number: String,
+}
+
+#[tauri::command]
+async fn check_mod_updates(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<HashMap<String, ModUpdateInfo>, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let mods_dir = instance_mods_dir(&data_dir, &inst);
+    let installed = scan_installed_mods(&mods_dir);
+    let mut futs = FuturesUnordered::new();
+
+    for m in installed {
+        if let (Some(pid), Some(cur_vid)) = (m.modrinth_project_id, m.modrinth_version_id) {
+            let client = state.http.clone();
+            let mc_ver = inst.mc_version.clone();
+            let loader = inst.loader;
+            futs.push(async move {
+                if let Ok(vers) = get_project_versions(
+                    &client,
+                    &pid,
+                    &mc_ver,
+                    loader,
+                    ModrinthProjectType::Mod,
+                )
+                .await
+                {
+                    let best = vers
+                        .iter()
+                        .find(|v| v.version_type == "release")
+                        .or_else(|| vers.first());
+                    if let Some(b) = best {
+                        if b.id != cur_vid {
+                            return Some((
+                                pid,
+                                ModUpdateInfo {
+                                    latest_version_id: b.id.clone(),
+                                    latest_version_number: b.version_number.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                None
+            });
+        }
+    }
+
+    let mut updates = HashMap::new();
+    while let Some(item) = futs.next().await {
+        if let Some((pid, info)) = item {
+            updates.insert(pid, info);
+        }
+    }
+    Ok(updates)
+}
+
+#[tauri::command]
+async fn launch_instance(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    server_override: Option<String>,
+) -> Result<(), String> {
+    if state
+        .is_launching
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Игра уже запускается или запущена.".to_string());
+    }
+
+    let (data_dir, mut instance, account) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let inst = find_instance(&cfg, &instance_id)?;
+        let acc = cfg
+            .selected_account_id
+            .as_ref()
+            .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
+            .or_else(|| cfg.accounts.first())
+            .cloned()
+            .ok_or_else(|| {
+                state.is_launching.store(false, Ordering::SeqCst);
+                "Нет выбранного аккаунта! Войдите в Skyline Cloud или создайте оффлайн-аккаунт."
+                    .to_string()
+            })?;
+        (cfg.data_dir.clone(), inst, acc)
+    };
+    if let Some(srv) = server_override.filter(|s| !s.trim().is_empty()) {
+        instance.auto_server = Some(srv);
+    }
+
+    let client = state.http.clone();
+    let launching_flag = state.is_launching.clone();
+    let config_arc = state.config.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let emit_ev = |ev: LaunchEventDto| {
+            let _ = app.emit("launch-event", ev);
+        };
+
+        let active_account = if account.kind == AccountKind::ElyBy && instance.engine == GameEngine::Java {
+            emit_ev(LaunchEventDto::Stage {
+                stage: "Проверка сессии Ely.by...".to_string(),
+            });
+            match ely_validate_or_refresh(&client, &account).await {
+                Ok(updated) => {
+                    if let Ok(mut cfg) = config_arc.lock() {
+                        if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
+                            *slot = updated.clone();
+                            let _ = save_config(&cfg);
+                        }
+                    }
+                    let _ = app.emit("account-updated", &updated);
+                    updated
+                }
+                Err(e) => {
+                    emit_ev(LaunchEventDto::Finished {
+                        ok: false,
+                        message: e.to_string(),
+                    });
+                    launching_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        } else if account.kind == AccountKind::SkylineCloud {
+            if let Ok(updated) = supa_refresh(&client, &data_dir, &account).await {
+                if let Ok(mut cfg) = config_arc.lock() {
+                    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
+                        *slot = updated.clone();
+                        let _ = save_config(&cfg);
+                    }
+                }
+                let _ = app.emit("account-updated", &updated);
+                updated
+            } else {
+                account
+            }
+        } else {
+            account
+        };
+
+        let (ltx, lrx) = mpsc::channel::<LaunchProgress>();
+        let app_fwd = app.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = lrx.recv() {
+                let ev = match msg {
+                    LaunchProgress::Stage(stage) => LaunchEventDto::Stage { stage },
+                    LaunchProgress::Progress {
+                        label,
+                        current,
+                        total,
+                    } => LaunchEventDto::Progress {
+                        label,
+                        current,
+                        total,
+                    },
+                    LaunchProgress::Log(line) => LaunchEventDto::Log { line },
+                };
+                let _ = app_fwd.emit("launch-event", ev);
+            }
+        });
+
+        let res = match instance.engine {
+            GameEngine::RustHorizon => {
+                launch_horizon_instance(&client, data_dir, instance, active_account, ltx).await
+            }
+            GameEngine::Java => {
+                prepare_and_launch(client, data_dir, instance, active_account, ltx).await
+            }
+        };
+        match res {
+            Ok(()) => emit_ev(LaunchEventDto::Finished {
+                ok: true,
+                message: "Игра завершилась корректно.".to_string(),
+            }),
+            Err(e) => emit_ev(LaunchEventDto::Finished {
+                ok: false,
+                message: e,
+            }),
+        }
+        launching_flag.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
+// ==========================================
+// Horizon (Rust) & Version Downloader
+// ==========================================
+
+#[tauri::command]
+async fn fetch_horizon_releases_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<HorizonBuildInfo>, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+    fetch_horizon_releases(&state.http, &data_dir).await
+}
+
+#[tauri::command]
+async fn download_horizon_build_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    channel: String,
+    download_url: String,
+) -> Result<Vec<HorizonBuildInfo>, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+
+    let (ltx, lrx) = mpsc::channel::<LaunchProgress>();
+    let app_fwd = app.clone();
+    std::thread::spawn(move || {
+        while let Ok(msg) = lrx.recv() {
+            let ev = match msg {
+                LaunchProgress::Stage(stage) => LaunchEventDto::Stage { stage },
+                LaunchProgress::Progress { label, current, total } => {
+                    LaunchEventDto::Progress { label, current, total }
+                }
+                LaunchProgress::Log(line) => LaunchEventDto::Log { line },
+            };
+            let _ = app_fwd.emit("launch-event", ev);
+        }
+    });
+
+    let _ = download_and_prepare_horizon(&state.http, &data_dir, &channel, &download_url, Some(&ltx)).await?;
+    fetch_horizon_releases(&state.http, &data_dir).await
+}
+
+#[tauri::command]
+async fn download_java_version_files(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<(), String> {
+    let (data_dir, instance) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    if instance.engine == GameEngine::RustHorizon {
+        let releases = fetch_horizon_releases(&state.http, &data_dir).await?;
+        let ch = instance.horizon_channel.as_deref().unwrap_or("nightly");
+        if let Some(rel) = releases.iter().find(|r| r.channel == ch && r.download_url.is_some()) {
+            let _ = download_and_prepare_horizon(
+                &state.http,
+                &data_dir,
+                &rel.channel,
+                rel.download_url.as_deref().unwrap_or(""),
+                None,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    let (ltx, lrx) = mpsc::channel::<LaunchProgress>();
+    let app_fwd = app.clone();
+    std::thread::spawn(move || {
+        while let Ok(msg) = lrx.recv() {
+            let ev = match msg {
+                LaunchProgress::Stage(stage) => LaunchEventDto::Stage { stage },
+                LaunchProgress::Progress { label, current, total } => {
+                    LaunchEventDto::Progress { label, current, total }
+                }
+                LaunchProgress::Log(line) => LaunchEventDto::Log { line },
+            };
+            let _ = app_fwd.emit("launch-event", ev);
+        }
+    });
+
+    download_instance_files(state.http.clone(), data_dir, instance, ltx).await
+}
+
+#[tauri::command]
+async fn get_horizon_mods(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<HorizonModsState, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let inst_dir = instance_dir(&data_dir, &inst);
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
+}
+
+#[tauri::command]
+fn save_horizon_extras_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    extras: HorizonExtrasSettings,
+) -> Result<HorizonExtrasSettings, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let inst_dir = instance_dir(&data_dir, &inst);
+    save_horizon_extras(&inst_dir, &extras)?;
+    Ok(extras)
+}
+
+#[tauri::command]
+async fn toggle_horizon_mod_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    mod_id: String,
+    enabled: bool,
+) -> Result<HorizonModsState, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let inst_dir = instance_dir(&data_dir, &inst);
+    toggle_horizon_hmod(&inst_dir, &mod_id, enabled)?;
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
+}
+
+#[tauri::command]
+async fn pick_and_import_horizon_mods(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<HorizonModsState, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let files = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Horizon Mods (*.hmod)", &["hmod"])
+            .pick_files()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let inst_dir = instance_dir(&data_dir, &inst);
+    if let Some(paths) = files {
+        let _ = import_horizon_hmod_files(&inst_dir, &paths)?;
+    }
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
+}
+
+#[tauri::command]
+async fn remove_horizon_mod_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    file_name: String,
+    mod_id: String,
+) -> Result<HorizonModsState, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let inst_dir = instance_dir(&data_dir, &inst);
+    remove_horizon_hmod(&inst_dir, &file_name, &mod_id)?;
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
+}
+
+#[tauri::command]
+async fn install_horizon_remote_mod(
+    state: State<'_, AppState>,
+    instance_id: String,
+    mod_id: String,
+    download_url: String,
+) -> Result<HorizonModsState, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let inst_dir = instance_dir(&data_dir, &inst);
+    install_remote_hmod(&state.http, &inst_dir, &mod_id, &download_url).await?;
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
+}
+
+// ==========================================
+// Build Import / Export (.zip & .mrpack)
+// ==========================================
+
+#[derive(Serialize)]
+struct ExportPackDto {
+    exported: bool,
+    path: Option<String>,
+    file_count: usize,
+}
+
+#[tauri::command]
+async fn export_instance_pack(
+    state: State<'_, AppState>,
+    instance_id: String,
+    include_worlds: Option<bool>,
+) -> Result<ExportPackDto, String> {
+    let (data_dir, inst) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
+    };
+    let default_name = format!("{}.skyline.zip", config::sanitize_slug(&inst.name));
+    let dest = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Сборка Minecraft (*.zip)", &["zip"])
+            .add_filter("Modrinth Modpack (*.mrpack)", &["mrpack"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(dest_path) = dest else {
+        return Ok(ExportPackDto {
+            exported: false,
+            path: None,
+            file_count: 0,
+        });
+    };
+
+    let dest_clone = dest_path.clone();
+    let with_saves = include_worlds.unwrap_or(false);
+    let count = tokio::task::spawn_blocking(move || {
+        modpacks::export_instance_archive(&data_dir, &inst, &dest_clone, with_saves)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(ExportPackDto {
+        exported: true,
+        path: Some(dest_path.display().to_string()),
+        file_count: count,
+    })
+}
+
+#[derive(Serialize)]
+struct ImportPackDto {
+    imported: bool,
+    config: LauncherConfig,
+    new_instance_name: Option<String>,
+}
+
+#[tauri::command]
+async fn import_instance_pack(state: State<'_, AppState>) -> Result<ImportPackDto, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Сборки (*.mrpack, *.zip)", &["mrpack", "zip"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (data_dir, default_ram, cur_cfg) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (cfg.data_dir.clone(), cfg.default_memory_mb, cfg.clone())
+    };
+
+    let Some(archive_path) = picked else {
+        return Ok(ImportPackDto {
+            imported: false,
+            config: cur_cfg,
+            new_instance_name: None,
+        });
+    };
+
+    let inst =
+        modpacks::import_build_archive(&state.http, &data_dir, &archive_path, default_ram).await?;
+    let name = inst.name.clone();
+    let id = inst.id.clone();
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.instances.push(inst);
+    cfg.selected_instance_id = Some(id);
+    save_config(&cfg)?;
+
+    Ok(ImportPackDto {
+        imported: true,
+        config: cfg.clone(),
+        new_instance_name: Some(name),
+    })
+}
+
+// ==========================================
+// Friends & Co-op Play Without VPN / Hamachi
+// ==========================================
+
+#[tauri::command]
+fn add_friend(
+    state: State<'_, AppState>,
+    nickname: String,
+    note: String,
+    room_code: Option<String>,
+) -> Result<LauncherConfig, String> {
+    let nick = nickname.trim().to_string();
+    if nick.is_empty() {
+        return Err("Введите ник друга.".to_string());
+    }
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let entry = FriendEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        nickname: nick,
+        note: note.trim().to_string(),
+        favorite: false,
+        last_room_code: room_code.filter(|s| !s.trim().is_empty()),
+        added_at: chrono::Utc::now().to_rfc3339(),
+    };
+    cfg.friends.push(entry);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn remove_friend(state: State<'_, AppState>, friend_id: String) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    cfg.friends.retain(|f| f.id != friend_id);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn toggle_friend_favorite(
+    state: State<'_, AppState>,
+    friend_id: String,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(f) = cfg.friends.iter_mut().find(|f| f.id == friend_id) {
+        f.favorite = !f.favorite;
+    }
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn coop_get_state(state: State<'_, AppState>) -> CoopStateDto {
+    state.coop.snapshot()
+}
+
+#[tauri::command]
+async fn coop_probe_ports() -> Vec<u16> {
+    probe_local_minecraft_ports().await
+}
+
+#[tauri::command]
+async fn coop_start_host(
+    state: State<'_, AppState>,
+    local_port: u16,
+    room_name: String,
+    try_upnp: bool,
+) -> Result<CoopHostStatus, String> {
+    let host_nick = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        cfg.selected_account_id
+            .as_ref()
+            .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
+            .map(|a| a.username.clone())
+            .unwrap_or_else(|| "SkylinePlayer".to_string())
+    };
+    state
+        .coop
+        .start_host(local_port, room_name, host_nick, try_upnp)
+        .await
+}
+
+#[tauri::command]
+fn coop_stop_host(state: State<'_, AppState>) -> CoopStateDto {
+    state.coop.stop_host();
+    state.coop.snapshot()
+}
+
+#[tauri::command]
+async fn coop_start_join(
+    state: State<'_, AppState>,
+    room_code: String,
+    local_port: Option<u16>,
+) -> Result<CoopJoinStatus, String> {
+    state.coop.start_join(&room_code, local_port).await
+}
+
+#[tauri::command]
+fn coop_stop_join(state: State<'_, AppState>) -> CoopStateDto {
+    state.coop.stop_join();
+    state.coop.snapshot()
+}
+
+fn main() {
+    let http = Client::builder()
+        .user_agent("skyline-launcher/0.3.0")
+        .build()
+        .unwrap_or_else(|_| Client::new());
+    let config = load_config();
+
+    tauri::Builder::default()
+        .manage(AppState {
+            http,
+            config: Arc::new(Mutex::new(config)),
+            is_launching: Arc::new(AtomicBool::new(false)),
+            coop: Arc::new(CoopManager::new()),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_initial_state,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            open_folder,
+            open_instance_folder,
+            open_external_url,
+            save_settings,
+            save_theme,
+            pick_background_image,
+            pick_data_dir,
+            pick_java_exe,
+            create_offline,
+            login_ely,
+            cloud_register,
+            cloud_login,
+            select_account,
+            delete_account,
+            pick_account_avatar,
+            clear_account_avatar_cmd,
+            fetch_versions,
+            fetch_loaders,
+            create_instance,
+            update_instance,
+            select_instance,
+            delete_instance,
+            rescan_java,
+            install_adoptium_java,
+            search_mods,
+            get_mod_versions,
+            install_mod,
+            list_installed_mods,
+            toggle_mod,
+            remove_mod,
+            pick_and_import_mods,
+            import_from_vanilla_mods,
+            check_mod_updates,
+            launch_instance,
+            fetch_horizon_releases_cmd,
+            download_horizon_build_cmd,
+            download_java_version_files,
+            get_horizon_mods,
+            save_horizon_extras_cmd,
+            toggle_horizon_mod_cmd,
+            pick_and_import_horizon_mods,
+            remove_horizon_mod_cmd,
+            install_horizon_remote_mod,
+            export_instance_pack,
+            import_instance_pack,
+            add_friend,
+            remove_friend,
+            toggle_friend_favorite,
+            coop_get_state,
+            coop_probe_ports,
+            coop_start_host,
+            coop_stop_host,
+            coop_start_join,
+            coop_stop_join,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Ошибка запуска Tauri приложения");
+}

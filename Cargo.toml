@@ -1,0 +1,37 @@
+[package]
+name = "mc-launcher"
+version = "0.3.0"
+edition = "2024"
+
+[[bin]]
+name = "skyline-launcher"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v3", "v4"] }
+md5 = "0.7"
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+directories = "6"
+rfd = "0.15"
+futures = "0.3"
+toml = "0.8"
+urlencoding = "2"
+chrono = { version = "0.4", features = ["serde"] }
+iroh = "1.5"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
