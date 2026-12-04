@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  CloudFriendItem,
   CloudFriendsStateDto,
   CloudLookupProfile,
   CoopStateDto,
@@ -153,6 +154,11 @@ export function FriendsPage({
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    friend: CloudFriendItem;
+  } | null>(null);
   const [lookupState, setLookupState] = useState<{
     checkedNick: string;
     profile: CloudLookupProfile | null;
@@ -213,6 +219,23 @@ export function FriendsPage({
     coopState.host.active,
     coopState.join.active,
   ]);
+
+  // Close friend context menu on outside click / Escape / scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
 
   // Decode room code preview whenever joinCode updates
   useEffect(() => {
@@ -361,6 +384,32 @@ export function FriendsPage({
         if (match) setJoinInstanceId(match.id);
       }
       onNotify(`Туннель подключён! Заходите на ${join.local_connect_addr}`);
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setJoinBusy(false);
+    }
+  };
+
+  const handleJoinAndLaunch = async (roomCode: string) => {
+    const code = roomCode.trim();
+    if (!code) return;
+    setJoinCode(code);
+    setJoinBusy(true);
+    try {
+      const join = await api.coopStartJoin(code, Number(joinPort) || 25566);
+      onCoopChange({ ...coopState, join });
+      const match = join.mc_version
+        ? instances.find((i) => matchesServerVersion(i, join.mc_version, join.engine))
+        : undefined;
+      const targetInst = match || selectedJoinInstance;
+      if (match) setJoinInstanceId(match.id);
+      if (join.local_connect_addr && targetInst) {
+        onNotify(`Туннель к ${join.host_nick} готов (${join.local_connect_addr}), запускаем ${targetInst.name}...`);
+        await onLaunchToServer(join.local_connect_addr, targetInst.id);
+      } else {
+        onNotify(`Туннель подключён! Заходите на ${join.local_connect_addr}`);
+      }
     } catch (e) {
       onNotify(String(e), true);
     } finally {
@@ -1657,6 +1706,15 @@ export function FriendsPage({
                       return (
                         <div
                           key={f.friendship_id}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setContextMenu({
+                              x: Math.min(e.clientX, window.innerWidth - 250),
+                              y: Math.min(e.clientY, window.innerHeight - 210),
+                              friend: f,
+                            });
+                          }}
+                          title="ПКМ — меню подключения к серверу друга"
                           style={{
                             padding: "12px 14px",
                             borderRadius: 14,
@@ -1668,6 +1726,7 @@ export function FriendsPage({
                             justifyContent: "space-between",
                             alignItems: "center",
                             gap: 10,
+                            cursor: "context-menu",
                           }}
                         >
                           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -1739,6 +1798,140 @@ export function FriendsPage({
           </div>
         )}
       </SpotlightCard>
+
+      {contextMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: "fixed",
+            left: contextMenu.x,
+            top: contextMenu.y,
+            zIndex: 9999,
+            minWidth: 235,
+            padding: 6,
+            borderRadius: 14,
+            background: "rgba(12, 16, 26, 0.96)",
+            border: "1px solid rgba(255, 255, 255, 0.14)",
+            boxShadow: "0 18px 40px rgba(0, 0, 0, 0.55)",
+            backdropFilter: "blur(16px)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          <div
+            style={{
+              padding: "6px 10px 7px",
+              borderBottom: "1px solid rgba(255,255,255,0.08)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span style={{ fontWeight: 700, fontSize: 12.5, color: "#F8FAFC" }}>
+              {contextMenu.friend.username}
+            </span>
+            <span
+              className="font-mono"
+              style={{
+                fontSize: 10,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: contextMenu.friend.room_code
+                  ? "rgba(34, 197, 94, 0.16)"
+                  : "rgba(148, 163, 184, 0.12)",
+                color: contextMenu.friend.room_code ? "#86EFAC" : "#94A3B8",
+              }}
+            >
+              {contextMenu.friend.room_code ? "СЕРВЕР ОНЛАЙН" : "ОФФЛАЙН"}
+            </span>
+          </div>
+
+          {contextMenu.friend.room_code ? (
+            <>
+              <button
+                type="button"
+                className="studio-btn studio-btn-jade"
+                style={{ justifyContent: "flex-start", padding: "8px 10px", fontSize: 12 }}
+                disabled={joinBusy || isLaunching}
+                onClick={() => {
+                  const code = contextMenu.friend.room_code || "";
+                  setContextMenu(null);
+                  handleJoinAndLaunch(code);
+                }}
+              >
+                <Play size={13} fill="currentColor" />
+                Подключиться и зайти в игру
+              </button>
+              <button
+                type="button"
+                className="studio-btn"
+                style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12 }}
+                disabled={joinBusy}
+                onClick={() => {
+                  const code = contextMenu.friend.room_code || "";
+                  setContextMenu(null);
+                  setJoinCode(code);
+                  handleJoin(code);
+                }}
+              >
+                <PlugZap size={13} color="#38BDF8" />
+                Только поднять туннель
+              </button>
+            </>
+          ) : (
+            <div
+              style={{
+                padding: "7px 10px",
+                fontSize: 11.5,
+                color: "var(--text-muted)",
+              }}
+            >
+              У друга сейчас нет открытого сервера
+            </div>
+          )}
+
+          <div style={{ height: 1, background: "rgba(255,255,255,0.08)", margin: "2px 0" }} />
+
+          <button
+            type="button"
+            className="studio-btn"
+            style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12 }}
+            onClick={() => {
+              const uid = contextMenu.friend.user_id;
+              setContextMenu(null);
+              onToggleFavorite(uid);
+            }}
+          >
+            <Star size={13} color="#FBBF24" />
+            {favoriteFriendIds.includes(contextMenu.friend.user_id)
+              ? "Убрать из избранного"
+              : "В избранное"}
+          </button>
+
+          <button
+            type="button"
+            className="studio-btn studio-btn-danger"
+            style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12 }}
+            onClick={async () => {
+              const fid = contextMenu.friend.friendship_id;
+              setContextMenu(null);
+              setActionBusyId(fid);
+              try {
+                await onRemoveFriend(fid);
+              } catch (e) {
+                onNotify(String(e), true);
+              } finally {
+                setActionBusyId(null);
+              }
+            }}
+          >
+            <Trash2 size={13} />
+            Удалить из друзей
+          </button>
+        </div>
+      )}
     </div>
   );
 }
