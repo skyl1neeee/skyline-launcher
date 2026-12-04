@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncWriteExt, copy};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -196,10 +196,7 @@ impl CoopManager {
             *g = Some(stop_tx);
         }
 
-        let transport_cfg = iroh::endpoint::QuicTransportConfig::builder()
-            .keep_alive_interval(std::time::Duration::from_secs(5))
-            .default_path_keep_alive_interval(std::time::Duration::from_secs(5))
-            .build();
+        let transport_cfg = build_low_latency_transport_config();
 
         let secret_key = SecretKey::generate();
         let endpoint = Endpoint::builder(presets::N0)
@@ -349,10 +346,7 @@ impl CoopManager {
             .port();
         let local_connect_addr = format!("127.0.0.1:{actual_port}");
 
-        let transport_cfg = iroh::endpoint::QuicTransportConfig::builder()
-            .keep_alive_interval(std::time::Duration::from_secs(5))
-            .default_path_keep_alive_interval(std::time::Duration::from_secs(5))
-            .build();
+        let transport_cfg = build_low_latency_transport_config();
 
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
@@ -466,12 +460,48 @@ pub async fn probe_tcp_port_open(port: u16) -> bool {
 
 async fn connect_local_game_port(port: u16) -> Result<TcpStream, std::io::Error> {
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    match TcpStream::connect(v4).await {
-        Ok(s) => Ok(s),
+    let stream = match TcpStream::connect(v4).await {
+        Ok(s) => s,
         Err(v4_err) => {
             let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-            TcpStream::connect(v6).await.map_err(|_| v4_err)
+            TcpStream::connect(v6).await.map_err(|_| v4_err)?
         }
+    };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn build_low_latency_transport_config() -> iroh::endpoint::QuicTransportConfig {
+    let mut builder = iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(std::time::Duration::from_secs(3))
+        .default_path_keep_alive_interval(std::time::Duration::from_secs(3))
+        .send_window(8 * 1024 * 1024);
+    if let Ok(srw) = iroh::endpoint::VarInt::from_u64(4 * 1024 * 1024) {
+        builder = builder.stream_receive_window(srw);
+    }
+    if let Ok(rw) = iroh::endpoint::VarInt::from_u64(16 * 1024 * 1024) {
+        builder = builder.receive_window(rw);
+    }
+    builder.build()
+}
+
+/// Copies stream data with a 32 KiB buffer and immediate flush after each read
+/// so small Minecraft tick/movement packets are never delayed by buffering.
+async fn relay_low_latency<R, W>(reader: &mut R, writer: &mut W) -> Result<u64, std::io::Error>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
+        total += n as u64;
     }
 }
 
@@ -484,7 +514,7 @@ async fn bridge_tcp_and_quic(
     let (mut tcp_r, mut tcp_w) = tcp.into_split();
 
     let up = async {
-        let res = copy(&mut tcp_r, send).await;
+        let res = relay_low_latency(&mut tcp_r, send).await;
         match &res {
             Ok(_) => {
                 let _ = send.flush().await;
@@ -497,7 +527,7 @@ async fn bridge_tcp_and_quic(
         res
     };
     let down = async {
-        let res = copy(recv, &mut tcp_w).await;
+        let res = relay_low_latency(recv, &mut tcp_w).await;
         let _ = tcp_w.flush().await;
         let _ = tcp_w.shutdown().await;
         res
