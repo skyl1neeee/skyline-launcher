@@ -29,6 +29,7 @@ import type {
   CloudLookupProfile,
   CoopStateDto,
   CoopTicket,
+  CustomServerCommand,
   GameEngine,
   Instance,
   LocalServerStatus,
@@ -126,6 +127,15 @@ export function FriendsPage({
     activeInstance?.loader === "Fabric" ? "Fabric" : "Vanilla"
   );
   const [copyMods, setCopyMods] = useState(false);
+  const [srvGamemode, setSrvGamemode] = useState("survival");
+  const [srvDifficulty, setSrvDifficulty] = useState("normal");
+  const [srvPvp, setSrvPvp] = useState(true);
+  const [srvMaxPlayers, setSrvMaxPlayers] = useState("20");
+  const [srvViewDistance, setSrvViewDistance] = useState("10");
+  const [showSrvSettings, setShowSrvSettings] = useState(false);
+  const [customCommands, setCustomCommands] = useState<CustomServerCommand[]>([]);
+  const [newCmdTrigger, setNewCmdTrigger] = useState("");
+  const [newCmdAction, setNewCmdAction] = useState("");
   const [serverCmd, setServerCmd] = useState("");
   const [showConsole, setShowConsole] = useState(false);
   const [hostPlayInstanceId, setHostPlayInstanceId] = useState<string>(
@@ -199,6 +209,10 @@ export function FriendsPage({
   );
 
   // Keep server & coop status synchronized
+  useEffect(() => {
+    api.serverGetCustomCommands().then(setCustomCommands).catch(() => {});
+  }, []);
+
   useEffect(() => {
     const refresh = () => {
       api.coopGetState().then(onCoopChange).catch(() => {});
@@ -320,6 +334,12 @@ export function FriendsPage({
         tryUpnp,
         sourceInstanceId: src?.id ?? null,
         copyMods: Boolean(src && copyMods && loader === "Fabric" && engine === "Java"),
+        gamemode: srvGamemode,
+        difficulty: srvDifficulty,
+        pvp: srvPvp,
+        maxPlayers: Number(srvMaxPlayers) || 20,
+        viewDistance: Number(srvViewDistance) || 10,
+        customCommands,
       });
       onServerChange(res.server);
       onCoopChange(res.coop);
@@ -710,6 +730,190 @@ export function FriendsPage({
                     />
                     Только лицензия Mojang (выкл. = заходят Skyline Cloud и оффлайн-игроки)
                   </label>
+
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    style={{ fontSize: 12, padding: "7px 10px", justifyContent: "space-between" }}
+                    onClick={() => setShowSrvSettings((v) => !v)}
+                  >
+                    <span>Настройки мира и кастомные команды (//wand, /vanish…)</span>
+                    <span className="font-mono" style={{ fontSize: 11, color: "var(--accent)" }}>
+                      {showSrvSettings ? "Скрыть" : `Команд: ${customCommands.filter((c) => c.enabled).length}`}
+                    </span>
+                  </button>
+
+                  {showSrvSettings && (
+                    <div
+                      style={{
+                        padding: 10,
+                        borderRadius: 12,
+                        background: "rgba(5, 8, 14, 0.65)",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 70px 70px", gap: 6 }}>
+                        <select
+                          className="studio-input"
+                          style={{ fontSize: 11.5 }}
+                          value={srvGamemode}
+                          onChange={(e) => setSrvGamemode(e.target.value)}
+                          title="Режим игры"
+                        >
+                          <option value="survival">Выживание</option>
+                          <option value="creative">Творческий</option>
+                          <option value="adventure">Приключение</option>
+                          <option value="spectator">Наблюдатель</option>
+                        </select>
+                        <select
+                          className="studio-input"
+                          style={{ fontSize: 11.5 }}
+                          value={srvDifficulty}
+                          onChange={(e) => setSrvDifficulty(e.target.value)}
+                          title="Сложность"
+                        >
+                          <option value="peaceful">Мирная</option>
+                          <option value="easy">Лёгкая</option>
+                          <option value="normal">Нормальная</option>
+                          <option value="hard">Сложная</option>
+                        </select>
+                        <input
+                          className="studio-input font-mono"
+                          style={{ fontSize: 11.5 }}
+                          value={srvMaxPlayers}
+                          onChange={(e) => setSrvMaxPlayers(e.target.value)}
+                          placeholder="20"
+                          title="Максимум игроков"
+                        />
+                        <input
+                          className="studio-input font-mono"
+                          style={{ fontSize: 11.5 }}
+                          value={srvViewDistance}
+                          onChange={(e) => setSrvViewDistance(e.target.value)}
+                          placeholder="10"
+                          title="Прорисовка чанков"
+                        />
+                      </div>
+
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 11.5,
+                          color: "var(--text-secondary)",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={srvPvp}
+                          onChange={(e) => setSrvPvp(e.target.checked)}
+                        />
+                        Разрешить PvP между игроками
+                      </label>
+
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                        Кастомные команды в чате (используйте <span className="font-mono">{"{player}"}</span>):
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 130, overflowY: "auto" }}>
+                        {customCommands.map((cmd, idx) => (
+                          <div
+                            key={`${cmd.trigger}-${idx}`}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              padding: "4px 6px",
+                              borderRadius: 8,
+                              background: "rgba(255,255,255,0.03)",
+                              fontSize: 11.5,
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={cmd.enabled}
+                              onChange={async (e) => {
+                                const next = customCommands.map((c, i) =>
+                                  i === idx ? { ...c, enabled: e.target.checked } : c
+                                );
+                                setCustomCommands(next);
+                                await api.serverSetCustomCommands(next).catch(() => {});
+                              }}
+                            />
+                            <span className="font-mono" style={{ color: "var(--accent)", minWidth: 68 }}>
+                              {cmd.trigger}
+                            </span>
+                            <span
+                              className="font-mono"
+                              style={{
+                                flex: 1,
+                                color: "var(--text-secondary)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={cmd.action}
+                            >
+                              {cmd.action === "__TOGGLE_VANISH__" ? "Вкл/выкл невидимость" : cmd.action}
+                            </span>
+                            <button
+                              type="button"
+                              className="studio-btn studio-btn-danger"
+                              style={{ padding: "2px 6px", fontSize: 10 }}
+                              onClick={async () => {
+                                const next = customCommands.filter((_, i) => i !== idx);
+                                setCustomCommands(next);
+                                await api.serverSetCustomCommands(next).catch(() => {});
+                              }}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "95px 1fr auto", gap: 6 }}>
+                        <input
+                          className="studio-input font-mono"
+                          style={{ fontSize: 11 }}
+                          value={newCmdTrigger}
+                          onChange={(e) => setNewCmdTrigger(e.target.value)}
+                          placeholder="/kit"
+                        />
+                        <input
+                          className="studio-input font-mono"
+                          style={{ fontSize: 11 }}
+                          value={newCmdAction}
+                          onChange={(e) => setNewCmdAction(e.target.value)}
+                          placeholder="give {player} diamond_sword 1"
+                        />
+                        <button
+                          type="button"
+                          className="studio-btn studio-btn-cobalt"
+                          style={{ padding: "5px 10px", fontSize: 11 }}
+                          onClick={async () => {
+                            const t = newCmdTrigger.trim();
+                            const a = newCmdAction.trim();
+                            if (!t || !a) return;
+                            const next = [
+                              ...customCommands,
+                              { trigger: t.startsWith("/") ? t : `/${t}`, action: a, enabled: true },
+                            ];
+                            setCustomCommands(next);
+                            setNewCmdTrigger("");
+                            setNewCmdAction("");
+                            await api.serverSetCustomCommands(next).catch(() => {});
+                          }}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <MagneticButton
                     className="studio-btn studio-btn-jade"

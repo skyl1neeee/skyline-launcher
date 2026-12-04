@@ -8,6 +8,7 @@ use crate::minecraft::{ensure_vanilla_server_jar_and_java, fetch_loader_versions
 use crate::models::{GameEngine, ModLoader};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,48 @@ const CLIENT_ONLY_MOD_PREFIXES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomServerCommand {
+    pub trigger: String,
+    pub action: String,
+    pub enabled: bool,
+}
+
+pub fn default_custom_commands() -> Vec<CustomServerCommand> {
+    vec![
+        CustomServerCommand {
+            trigger: "//wand".to_string(),
+            action: "give {player} wooden_axe 1; tellraw {player} {\"text\":\"[Skyline] Выдан //wand!\",\"color\":\"green\"}".to_string(),
+            enabled: true,
+        },
+        CustomServerCommand {
+            trigger: "/vanish".to_string(),
+            action: "__TOGGLE_VANISH__".to_string(),
+            enabled: true,
+        },
+        CustomServerCommand {
+            trigger: "/heal".to_string(),
+            action: "effect give {player} minecraft:instant_health 1 10 true; effect give {player} minecraft:saturation 1 10 true".to_string(),
+            enabled: true,
+        },
+        CustomServerCommand {
+            trigger: "/day".to_string(),
+            action: "time set day".to_string(),
+            enabled: true,
+        },
+        CustomServerCommand {
+            trigger: "/gmc".to_string(),
+            action: "gamemode creative {player}".to_string(),
+            enabled: true,
+        },
+        CustomServerCommand {
+            trigger: "/gms".to_string(),
+            action: "gamemode survival {player}".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartServerRequest {
     pub engine: GameEngine,
     pub mc_version: String,
@@ -56,6 +99,18 @@ pub struct StartServerRequest {
     pub try_upnp: bool,
     pub mods_source_dir: Option<PathBuf>,
     pub copy_mods: bool,
+    #[serde(default)]
+    pub gamemode: Option<String>,
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    #[serde(default)]
+    pub pvp: Option<bool>,
+    #[serde(default)]
+    pub max_players: Option<u32>,
+    #[serde(default)]
+    pub view_distance: Option<u32>,
+    #[serde(default)]
+    pub custom_commands: Option<Vec<CustomServerCommand>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -80,6 +135,8 @@ pub struct ServerManager {
     pid: Arc<Mutex<Option<u32>>>,
     stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     generation: Arc<AtomicU64>,
+    custom_commands: Arc<Mutex<Vec<CustomServerCommand>>>,
+    vanished_players: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for ServerManager {
@@ -101,7 +158,22 @@ impl ServerManager {
             pid: Arc::new(Mutex::new(None)),
             stdin: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            custom_commands: Arc::new(Mutex::new(default_custom_commands())),
+            vanished_players: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn set_custom_commands(&self, cmds: Vec<CustomServerCommand>) {
+        if let Ok(mut g) = self.custom_commands.lock() {
+            *g = cmds;
+        }
+    }
+
+    pub fn get_custom_commands(&self) -> Vec<CustomServerCommand> {
+        self.custom_commands
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_custom_commands())
     }
 
     pub fn snapshot(&self) -> LocalServerStatus {
@@ -184,6 +256,13 @@ impl ServerManager {
     ) -> Result<(LocalServerStatus, CoopHostStatus), String> {
         self.stop_server();
         coop.stop_host();
+
+        if let Some(ref cmds) = req.custom_commands {
+            self.set_custom_commands(cmds.clone());
+        }
+        if let Ok(mut vp) = self.vanished_players.lock() {
+            vp.clear();
+        }
 
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -388,6 +467,11 @@ impl ServerManager {
                 write_eula_txt(&srv_dir)?;
                 let port_str = actual_port.to_string();
                 let online_str = if req.online_mode { "true" } else { "false" };
+                let gm_str = req.gamemode.as_deref().unwrap_or("survival");
+                let diff_str = req.difficulty.as_deref().unwrap_or("normal");
+                let pvp_str = if req.pvp.unwrap_or(true) { "true" } else { "false" };
+                let max_p_str = req.max_players.unwrap_or(20).clamp(1, 100).to_string();
+                let vd_str = req.view_distance.unwrap_or(10).clamp(4, 32).to_string();
                 upsert_server_properties(
                     &srv_dir.join("server.properties"),
                     &[
@@ -399,7 +483,11 @@ impl ServerManager {
                         ("enforce-whitelist", "false"),
                         ("level-name", &world_name),
                         ("motd", &room_name),
-                        ("max-players", "20"),
+                        ("gamemode", gm_str),
+                        ("difficulty", diff_str),
+                        ("pvp", pvp_str),
+                        ("max-players", &max_p_str),
+                        ("view-distance", &vd_str),
                     ],
                 )?;
 
@@ -441,11 +529,17 @@ impl ServerManager {
         let pid_arc = self.pid.clone();
         let stdin_arc = self.stdin.clone();
         let gen_arc = self.generation.clone();
+        let cmds_arc = self.custom_commands.clone();
+        let vanish_arc = self.vanished_players.clone();
 
         if let Some(stdout) = child.stdout.take() {
             let st_c = status_arc.clone();
+            let si_c = stdin_arc.clone();
+            let cm_c = cmds_arc.clone();
+            let vn_c = vanish_arc.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    try_dispatch_custom_chat_command(&line, &cm_c, &vn_c, &si_c, &st_c);
                     push_log_to_status(&st_c, line);
                 }
             });
@@ -591,6 +685,88 @@ fn push_log_to_status(st_arc: &Arc<Mutex<LocalServerStatus>>, line: String) {
         if g.logs.len() > 140 {
             let drop_n = g.logs.len() - 140;
             g.logs.drain(0..drop_n);
+        }
+    }
+}
+
+pub fn extract_chat_command(line: &str) -> Option<(String, String)> {
+    // Matches lines like "[12:00:00] [Server thread/INFO]: <Player> //wand" or "[Not Secure] <Player> /vanish"
+    let lt = line.find('<')?;
+    let gt = line[lt + 1..].find('>')? + lt + 1;
+    let player = line[lt + 1..gt].trim();
+    if player.is_empty() || player.contains(' ') {
+        return None;
+    }
+    let msg = line[gt + 1..].trim();
+    if msg.starts_with('/') {
+        Some((player.to_string(), msg.to_string()))
+    } else {
+        None
+    }
+}
+
+fn try_dispatch_custom_chat_command(
+    line: &str,
+    cmds_arc: &Arc<Mutex<Vec<CustomServerCommand>>>,
+    vanish_arc: &Arc<Mutex<HashSet<String>>>,
+    stdin_arc: &Arc<Mutex<Option<std::process::ChildStdin>>>,
+    st_arc: &Arc<Mutex<LocalServerStatus>>,
+) {
+    let Some((player, msg)) = extract_chat_command(line) else {
+        return;
+    };
+    let trigger = msg.split_whitespace().next().unwrap_or("").to_lowercase();
+    let matched = cmds_arc
+        .lock()
+        .ok()
+        .and_then(|list| {
+            list.iter()
+                .find(|c| c.enabled && c.trigger.trim().to_lowercase() == trigger)
+                .cloned()
+        });
+    let Some(cmd_def) = matched else {
+        return;
+    };
+
+    let actions: Vec<String> = if cmd_def.action.trim() == "__TOGGLE_VANISH__" {
+        let now_vanished = if let Ok(mut set) = vanish_arc.lock() {
+            if set.contains(&player) {
+                set.remove(&player);
+                false
+            } else {
+                set.insert(player.clone());
+                true
+            }
+        } else {
+            true
+        };
+        if now_vanished {
+            vec![
+                format!("effect give {player} minecraft:invisibility 999999 0 true"),
+                format!("tellraw {player} {{\"text\":\"[Skyline] Невидимость (/vanish) включена\",\"color\":\"aqua\"}}"),
+            ]
+        } else {
+            vec![
+                format!("effect clear {player} minecraft:invisibility"),
+                format!("tellraw {player} {{\"text\":\"[Skyline] Невидимость (/vanish) выключена\",\"color\":\"gray\"}}"),
+            ]
+        }
+    } else {
+        cmd_def
+            .action
+            .split([';', '\n'])
+            .map(|s| s.trim().replace("{player}", &player))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    if let Ok(mut guard) = stdin_arc.lock() {
+        if let Some(ref mut writer) = *guard {
+            for act in actions {
+                let _ = writeln!(writer, "{act}");
+                push_log_to_status(st_arc, format!("[Skyline Cmd] {act}"));
+            }
+            let _ = writer.flush();
         }
     }
 }
@@ -789,6 +965,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extract_chat_command_parses_player_and_trigger() {
+        assert_eq!(
+            extract_chat_command("[20:45:10] [Server thread/INFO]: <Skyline> //wand"),
+            Some(("Skyline".to_string(), "//wand".to_string()))
+        );
+        assert_eq!(
+            extract_chat_command("[20:45:12] [Server thread/INFO]: [Not Secure] <Alex> /vanish"),
+            Some(("Alex".to_string(), "/vanish".to_string()))
+        );
+        assert_eq!(
+            extract_chat_command("[20:45:15] [Server thread/INFO]: <Alex> hello world"),
+            None
+        );
+    }
+
+    #[test]
     fn server_properties_preserves_and_updates_keys() {
         let tmp = std::env::temp_dir().join(format!("skyline-sp-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -863,6 +1055,12 @@ mod tests {
             try_upnp: false,
             mods_source_dir: None,
             copy_mods: false,
+            gamemode: None,
+            difficulty: None,
+            pvp: None,
+            max_players: None,
+            view_distance: None,
+            custom_commands: None,
         };
         let (srv_st, host_st) = srv_mgr
             .start_and_host(&client, &data_dir, &coop_host, req, "HostJava".to_string())
@@ -995,6 +1193,12 @@ mod tests {
             try_upnp: false,
             mods_source_dir: None,
             copy_mods: false,
+            gamemode: None,
+            difficulty: None,
+            pvp: None,
+            max_players: None,
+            view_distance: None,
+            custom_commands: None,
         };
         let (h_srv_st, h_host_st) = h_srv_mgr
             .start_and_host(&client, &data_dir, &h_host, h_req, "HostRust".to_string())

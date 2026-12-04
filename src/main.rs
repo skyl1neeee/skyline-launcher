@@ -34,7 +34,7 @@ use coop::{
     decode_coop_ticket, probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager,
     CoopStateDto, CoopTicket,
 };
-use server::{LocalServerStatus, ServerManager, StartServerRequest};
+use server::{CustomServerCommand, LocalServerStatus, ServerManager, StartServerRequest};
 use discovery::{
     import_build_folders, import_version_into_data_dir, scan_pc_minecraft, DiscoveredBuild,
     DiscoveredMinecraftDto, DiscoveredVersion,
@@ -1891,6 +1891,12 @@ async fn server_start_and_host(
     try_upnp: bool,
     source_instance_id: Option<String>,
     copy_mods: bool,
+    gamemode: Option<String>,
+    difficulty: Option<String>,
+    pvp: Option<bool>,
+    max_players: Option<u32>,
+    view_distance: Option<u32>,
+    custom_commands: Option<Vec<CustomServerCommand>>,
 ) -> Result<ServerAndCoopDto, String> {
     let (data_dir, host_nick, mods_source_dir) = {
         let cfg = state
@@ -1924,6 +1930,12 @@ async fn server_start_and_host(
         try_upnp,
         mods_source_dir,
         copy_mods,
+        gamemode,
+        difficulty,
+        pvp,
+        max_players,
+        view_distance,
+        custom_commands,
     };
 
     let (server, _host) = state
@@ -1950,6 +1962,20 @@ fn server_stop(state: State<'_, AppState>) -> ServerAndCoopDto {
 fn server_send_command(state: State<'_, AppState>, command: String) -> Result<LocalServerStatus, String> {
     state.server.send_command(&command)?;
     Ok(state.server.snapshot())
+}
+
+#[tauri::command]
+fn server_get_custom_commands(state: State<'_, AppState>) -> Vec<CustomServerCommand> {
+    state.server.get_custom_commands()
+}
+
+#[tauri::command]
+fn server_set_custom_commands(
+    state: State<'_, AppState>,
+    commands: Vec<CustomServerCommand>,
+) -> Vec<CustomServerCommand> {
+    state.server.set_custom_commands(commands);
+    state.server.get_custom_commands()
 }
 
 #[tauri::command]
@@ -2128,6 +2154,8 @@ fn main() {
             server_start_and_host,
             server_stop,
             server_send_command,
+            server_get_custom_commands,
+            server_set_custom_commands,
         ])
         .build(tauri::generate_context!())
         .expect("Ошибка сборки Tauri приложения")

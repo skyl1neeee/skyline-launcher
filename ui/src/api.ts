@@ -7,6 +7,7 @@ import type {
   CoopJoinStatus,
   CoopStateDto,
   CoopTicket,
+  CustomServerCommand,
   DiscoveredBuild,
   DiscoveredMinecraftDto,
   DiscoveredVersion,
@@ -242,6 +243,12 @@ export const api = {
     tryUpnp: boolean;
     sourceInstanceId?: string | null;
     copyMods: boolean;
+    gamemode?: string;
+    difficulty?: string;
+    pvp?: boolean;
+    maxPlayers?: number;
+    viewDistance?: number;
+    customCommands?: CustomServerCommand[];
   }) =>
     invoke<ServerAndCoopDto>("server_start_and_host", {
       engine: params.engine,
@@ -257,10 +264,19 @@ export const api = {
       tryUpnp: params.tryUpnp,
       sourceInstanceId: params.sourceInstanceId ?? null,
       copyMods: params.copyMods,
+      gamemode: params.gamemode ?? null,
+      difficulty: params.difficulty ?? null,
+      pvp: params.pvp ?? null,
+      maxPlayers: params.maxPlayers ?? null,
+      viewDistance: params.viewDistance ?? null,
+      customCommands: params.customCommands ?? null,
     }),
   serverStop: () => invoke<ServerAndCoopDto>("server_stop"),
   serverSendCommand: (command: string) =>
     invoke<LocalServerStatus>("server_send_command", { command }),
+  serverGetCustomCommands: () => invoke<CustomServerCommand[]>("server_get_custom_commands"),
+  serverSetCustomCommands: (commands: CustomServerCommand[]) =>
+    invoke<CustomServerCommand[]>("server_set_custom_commands", { commands }),
 };
 
 export function formatDownloads(n: number): string {

@@ -197,6 +197,12 @@ export interface LocalServerStatus {
   error: string | null;
 }
 
+export interface CustomServerCommand {
+  trigger: string;
+  action: string;
+  enabled: boolean;
+}
+
 export interface ServerAndCoopDto {
   server: LocalServerStatus;
   coop: CoopStateDto;
