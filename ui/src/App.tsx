@@ -895,6 +895,10 @@ export function App() {
                       accounts={config.accounts}
                       selectedAccountId={activeAccount?.id || null}
                       avatarDataUrls={avatarDataUrls}
+                      onAccountsMutated={(dto) => {
+                        setConfig(dto.config);
+                        setAvatarDataUrls(dto.avatar_data_urls);
+                      }}
                       onCloudRegister={async (username, password, email) => {
                         const res = await api.cloudRegister(username, password, email);
                         setConfig(res.config);

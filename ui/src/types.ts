@@ -8,7 +8,7 @@ export type NavTab =
   | "logs"
   | "settings";
 
-export type AccountKind = "Offline" | "ElyBy" | "SkylineCloud";
+export type AccountKind = "Offline" | "ElyBy" | "SkylineCloud" | "Microsoft";
 export type GameEngine = "Java" | "RustHorizon";
 export type ModLoader = "Vanilla" | "Fabric" | "Quilt" | "NeoForge" | "Forge";
 
@@ -37,6 +37,8 @@ export interface Account {
   client_token: string | null;
   avatar_path?: string | null;
   avatar_url?: string | null;
+  skin_path?: string | null;
+  skin_variant?: string | null;
   remote_user_id?: string | null;
   created_at: string;
 }

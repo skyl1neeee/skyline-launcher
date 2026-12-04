@@ -16,7 +16,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { api } from "../api";
-import type { Account } from "../types";
+import type { Account, AccountsMutationDto } from "../types";
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
 import { PixelAvatar } from "../components/PixelAvatar";
@@ -40,6 +40,7 @@ interface AccountsPageProps {
   onDeleteAccount: (id: string) => void;
   onPickAvatar: (id: string) => Promise<void>;
   onClearAvatar: (id: string) => Promise<void>;
+  onAccountsMutated: (dto: AccountsMutationDto) => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
@@ -55,6 +56,7 @@ export function AccountsPage({
   onDeleteAccount,
   onPickAvatar,
   onClearAvatar,
+  onAccountsMutated,
   onToast,
 }: AccountsPageProps) {
   const [cloudMode, setCloudMode] = useState<"register" | "login">("register");
@@ -78,6 +80,15 @@ export function AccountsPage({
   const [elyError, setElyError] = useState<string | null>(null);
 
   const [avatarBusyId, setAvatarBusyId] = useState<string | null>(null);
+  const [skinBusyId, setSkinBusyId] = useState<string | null>(null);
+  const [skinVariant, setSkinVariant] = useState<"classic" | "slim">("classic");
+  const [msDevice, setMsDevice] = useState<{
+    device_code: string;
+    user_code: string;
+    verification_uri: string;
+  } | null>(null);
+  const [msBusy, setMsBusy] = useState(false);
+  const [msError, setMsError] = useState<string | null>(null);
 
   const activeAccount =
     accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
@@ -203,6 +214,14 @@ export function AccountsPage({
   };
 
   const badgeStyle = (kind: Account["kind"]) => {
+    if (kind === "Microsoft") {
+      return {
+        color: "#22C55E",
+        label: "Mojang / Microsoft",
+        spotlight: "ОФИЦИАЛЬНЫЙ АККАУНТ MOJANG • ЛИЦЕНЗИОННЫЙ ВХОД",
+        bg: "linear-gradient(125deg, rgba(34,197,94,0.14), rgba(15,19,30,0.78))",
+      };
+    }
     if (kind === "SkylineCloud") {
       return {
         color: "#A3FF12",
@@ -325,7 +344,42 @@ export function AccountsPage({
               </div>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <select
+                className="studio-input"
+                value={skinVariant}
+                onChange={(e) => setSkinVariant(e.target.value as "classic" | "slim")}
+                style={{ width: 112, padding: "8px 10px", fontSize: 12 }}
+                title="Модель скина"
+              >
+                <option value="classic">Classic</option>
+                <option value="slim">Slim (Alex)</option>
+              </select>
+              <MagneticButton
+                className="studio-btn"
+                style={{ padding: "9px 14px", fontSize: 12.5 }}
+                disabled={skinBusyId === activeAccount.id}
+                onClick={async () => {
+                  setSkinBusyId(activeAccount.id);
+                  try {
+                    const dto = await api.pickAndSetSkin(activeAccount.id, skinVariant);
+                    if (dto) {
+                      onAccountsMutated(dto);
+                      onToast(
+                        activeAccount.kind === "Microsoft"
+                          ? "Скин загружен на сервер Mojang!"
+                          : "Скин сохранён локально!"
+                      );
+                    }
+                  } catch (e) {
+                    onToast(`Ошибка смены скина: ${e instanceof Error ? e.message : String(e)}`);
+                  } finally {
+                    setSkinBusyId(null);
+                  }
+                }}
+              >
+                {skinBusyId === activeAccount.id ? "Загрузка..." : "Сменить скин (.png)"}
+              </MagneticButton>
               <MagneticButton
                 className="studio-btn studio-btn-jade"
                 style={{ padding: "9px 14px", fontSize: 12.5 }}
@@ -714,6 +768,138 @@ export function AccountsPage({
               {elyBusy ? "Авторизация..." : "Войти через Ely.by"}
             </MagneticButton>
           </form>
+        </SpotlightCard>
+
+        {/* Login via Official Mojang / Microsoft */}
+        <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div>
+              <div className="font-mono" style={{ fontSize: 10.5, color: "#22C55E" }}>
+                ОФИЦИАЛЬНАЯ ЛИЦЕНЗИЯ
+              </div>
+              <h2 className="font-display" style={{ margin: "2px 0 0", fontSize: 16 }}>
+                Войти через Mojang / Microsoft
+              </h2>
+            </div>
+
+            {msDevice ? (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 12,
+                  background: "rgba(34,197,94,0.08)",
+                  border: "1px solid rgba(34,197,94,0.28)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  Откройте страницу входа Microsoft и введите код:
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <code
+                    className="font-mono"
+                    style={{
+                      fontSize: 18,
+                      fontWeight: 700,
+                      letterSpacing: "0.08em",
+                      color: "#4ADE80",
+                    }}
+                  >
+                    {msDevice.user_code}
+                  </code>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    style={{ padding: "5px 9px", fontSize: 11.5 }}
+                    onClick={() => {
+                      navigator.clipboard.writeText(msDevice.user_code);
+                      onToast("Код скопирован!");
+                    }}
+                  >
+                    <Copy size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn studio-btn-jade"
+                    style={{ padding: "5px 10px", fontSize: 11.5 }}
+                    onClick={() => api.openExternalUrl(msDevice.verification_uri)}
+                  >
+                    <ExternalLink size={13} />
+                    Открыть
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                  <MagneticButton
+                    type="button"
+                    disabled={msBusy}
+                    className="studio-btn studio-btn-jade"
+                    style={{ flex: 1, padding: "9px 12px" }}
+                    onClick={async () => {
+                      setMsBusy(true);
+                      setMsError(null);
+                      try {
+                        const res = await api.msPollLogin(msDevice.device_code);
+                        if (res.status === "authorized" && res.accounts) {
+                          onAccountsMutated(res.accounts);
+                          setMsDevice(null);
+                          onToast("Официальный аккаунт Mojang подключён!");
+                        } else if (res.status === "expired") {
+                          setMsDevice(null);
+                          setMsError(res.message || "Срок действия кода истёк");
+                        } else {
+                          onToast("Ожидаем подтверждения в браузере...");
+                        }
+                      } catch (e) {
+                        setMsError(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setMsBusy(false);
+                      }
+                    }}
+                  >
+                    {msBusy ? "Проверка..." : "Я вошёл — проверить"}
+                  </MagneticButton>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    style={{ padding: "9px 12px" }}
+                    onClick={() => setMsDevice(null)}
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <MagneticButton
+                type="button"
+                disabled={msBusy}
+                className="studio-btn studio-btn-jade"
+                style={{ width: "100%", padding: "11px 16px" }}
+                onClick={async () => {
+                  setMsBusy(true);
+                  setMsError(null);
+                  try {
+                    const dc = await api.msStartLogin();
+                    setMsDevice(dc);
+                    navigator.clipboard.writeText(dc.user_code).catch(() => {});
+                    api.openExternalUrl(dc.verification_uri).catch(() => {});
+                  } catch (e) {
+                    setMsError(e instanceof Error ? e.message : String(e));
+                  } finally {
+                    setMsBusy(false);
+                  }
+                }}
+              >
+                <LogIn size={15} />
+                {msBusy ? "Подготовка..." : "Войти через Microsoft"}
+              </MagneticButton>
+            )}
+
+            {msError && (
+              <div style={{ fontSize: 12, color: "#FDA4AF" }}>{msError}</div>
+            )}
+          </div>
         </SpotlightCard>
       </div>
 

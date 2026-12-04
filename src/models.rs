@@ -6,6 +6,7 @@ pub enum AccountKind {
     Offline,
     ElyBy,
     SkylineCloud,
+    Microsoft,
 }
 
 impl AccountKind {
@@ -14,6 +15,7 @@ impl AccountKind {
             AccountKind::Offline => "Оффлайн",
             AccountKind::ElyBy => "Ely.by",
             AccountKind::SkylineCloud => "Skyline Cloud",
+            AccountKind::Microsoft => "Mojang / Microsoft",
         }
     }
 }
@@ -34,6 +36,10 @@ pub struct Account {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub remote_user_id: Option<String>,
+    #[serde(default)]
+    pub skin_path: Option<String>,
+    #[serde(default)]
+    pub skin_variant: Option<String>,
     pub created_at: String,
 }
 

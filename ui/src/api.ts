@@ -79,6 +79,25 @@ export const api = {
     invoke<AccountsMutationDto | null>("pick_account_avatar", { accountId }),
   clearAccountAvatar: (accountId: string) =>
     invoke<AccountsMutationDto>("clear_account_avatar_cmd", { accountId }),
+  msStartLogin: () =>
+    invoke<{
+      device_code: string;
+      user_code: string;
+      verification_uri: string;
+      expires_in: number;
+      interval: number;
+    }>("ms_start_login"),
+  msPollLogin: (deviceCode: string) =>
+    invoke<{
+      status: string;
+      accounts: AccountsMutationDto | null;
+      message: string | null;
+    }>("ms_poll_login", { deviceCode }),
+  pickAndSetSkin: (accountId: string, variant: "classic" | "slim") =>
+    invoke<AccountsMutationDto | null>("pick_and_set_skin", {
+      accountId,
+      variant,
+    }),
 
   fetchVersions: () => invoke<McVersionEntry[]>("fetch_versions"),
   fetchLoaders: (loader: ModLoader, mcVersion: string) =>

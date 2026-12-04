@@ -66,6 +66,8 @@ pub fn create_offline_account(username: &str) -> Result<Account, String> {
         client_token: None,
         avatar_path: None,
         avatar_url: None,
+        skin_path: None,
+        skin_variant: None,
         remote_user_id: None,
         created_at: Utc::now().to_rfc3339(),
     })
@@ -214,6 +216,8 @@ pub async fn ely_authenticate(
         client_token: Some(parsed.client_token.unwrap_or(client_token)),
         avatar_path: None,
         avatar_url: None,
+        skin_path: None,
+        skin_variant: None,
         remote_user_id: None,
         created_at: Utc::now().to_rfc3339(),
     })
@@ -386,6 +390,321 @@ pub async fn ensure_authlib_injector(
 
     let prefetched_b64 = base64::engine::general_purpose::STANDARD.encode(metadata_json.as_bytes());
     Ok((jar_path, prefetched_b64))
+}
+
+const MS_CLIENT_ID: &str = "00000000402b5328";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsDeviceCodeDto {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsPollDto {
+    /// "pending" | "authorized" | "expired"
+    pub status: String,
+    pub account: Option<Account>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MsDeviceCodeResp {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+    #[serde(default = "default_interval")]
+    interval: u64,
+}
+
+fn default_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+struct MsTokenResp {
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MsErrorResp {
+    error: String,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct XblResp {
+    token: String,
+    display_claims: XblDisplayClaims,
+}
+
+#[derive(Debug, Deserialize)]
+struct XblDisplayClaims {
+    xui: Vec<XblXui>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XblXui {
+    uhs: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct McLoginResp {
+    access_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct McProfileResp {
+    id: String,
+    name: String,
+}
+
+/// Starts Microsoft OAuth 2.0 Device Code Flow for Minecraft (Mojang) login.
+pub async fn ms_start_device_login(client: &reqwest::Client) -> Result<MsDeviceCodeDto, String> {
+    let resp = client
+        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode")
+        .form(&[
+            ("client_id", MS_CLIENT_ID),
+            ("scope", "XboxLive.signin offline_access"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к Microsoft OAuth: {e}"))?;
+
+    if !resp.status().is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("Ошибка Microsoft OAuth: {txt}"));
+    }
+
+    let parsed: MsDeviceCodeResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ Microsoft devicecode: {e}"))?;
+
+    Ok(MsDeviceCodeDto {
+        device_code: parsed.device_code,
+        user_code: parsed.user_code,
+        verification_uri: parsed.verification_uri,
+        expires_in: parsed.expires_in,
+        interval: parsed.interval,
+    })
+}
+
+/// Polls Microsoft OAuth token endpoint; on success, exchanges through Xbox Live -> XSTS -> Minecraft Services.
+pub async fn ms_poll_device_login(
+    client: &reqwest::Client,
+    device_code: &str,
+) -> Result<MsPollDto, String> {
+    let resp = client
+        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", MS_CLIENT_ID),
+            ("device_code", device_code),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка опроса токена Microsoft: {e}"))?;
+
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(err) = serde_json::from_str::<MsErrorResp>(&body) {
+            if err.error == "authorization_pending" || err.error == "slow_down" {
+                return Ok(MsPollDto {
+                    status: "pending".to_string(),
+                    account: None,
+                    message: None,
+                });
+            }
+            if err.error == "expired_token" {
+                return Ok(MsPollDto {
+                    status: "expired".to_string(),
+                    account: None,
+                    message: Some("Срок действия кода истёк, запросите новый".to_string()),
+                });
+            }
+            return Err(err.error_description.unwrap_or(err.error));
+        }
+        return Err(format!("Ошибка Microsoft token: {body}"));
+    }
+
+    let ms_tok: MsTokenResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный JSON токена Microsoft: {e}"))?;
+
+    // 1. Xbox Live authenticate
+    let xbl_resp = client
+        .post("https://user.auth.xboxlive.com/user/authenticate")
+        .json(&serde_json::json!({
+            "Properties": {
+                "AuthMethod": "RPS",
+                "SiteName": "user.auth.xboxlive.com",
+                "RpsTicket": format!("d={}", ms_tok.access_token)
+            },
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка Xbox Live: {e}"))?;
+
+    if !xbl_resp.status().is_success() {
+        let txt = xbl_resp.text().await.unwrap_or_default();
+        return Err(format!("Xbox Live отклонил вход: {txt}"));
+    }
+    let xbl: XblResp = xbl_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ XBL: {e}"))?;
+    let user_hash = xbl
+        .display_claims
+        .xui
+        .first()
+        .map(|x| x.uhs.clone())
+        .ok_or_else(|| "XBL не вернул user hash".to_string())?;
+
+    // 2. XSTS authorize
+    let xsts_resp = client
+        .post("https://xsts.auth.xboxlive.com/xsts/authorize")
+        .json(&serde_json::json!({
+            "Properties": {
+                "SandboxId": "RETAIL",
+                "UserTokens": [xbl.token]
+            },
+            "RelyingParty": "rp://api.minecraftservices.com/",
+            "TokenType": "JWT"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка XSTS: {e}"))?;
+
+    if !xsts_resp.status().is_success() {
+        let txt = xsts_resp.text().await.unwrap_or_default();
+        return Err(format!("XSTS отклонил вход (возможно, нет аккаунта Xbox): {txt}"));
+    }
+    let xsts: XblResp = xsts_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ XSTS: {e}"))?;
+
+    // 3. Minecraft login_with_xbox
+    let mc_resp = client
+        .post("https://api.minecraftservices.com/authentication/login_with_xbox")
+        .json(&serde_json::json!({
+            "identityToken": format!("XBL3.0 x={};{}", user_hash, xsts.token)
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка входа в Minecraft Services: {e}"))?;
+
+    if !mc_resp.status().is_success() {
+        let txt = mc_resp.text().await.unwrap_or_default();
+        return Err(format!("Minecraft Services отклонил вход: {txt}"));
+    }
+    let mc_login: McLoginResp = mc_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ MC login: {e}"))?;
+
+    // 4. Minecraft profile
+    let prof_resp = client
+        .get("https://api.minecraftservices.com/minecraft/profile")
+        .bearer_auth(&mc_login.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось получить профиль Minecraft: {e}"))?;
+
+    if !prof_resp.status().is_success() {
+        let txt = prof_resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "На этом аккаунте Microsoft не куплен Minecraft Java Edition: {txt}"
+        ));
+    }
+    let prof: McProfileResp = prof_resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный профиль Minecraft: {e}"))?;
+
+    let account = Account {
+        id: Uuid::new_v4().to_string(),
+        kind: AccountKind::Microsoft,
+        username: prof.name,
+        uuid: prof.id.replace('-', "").to_lowercase(),
+        ely_login: None,
+        access_token: Some(mc_login.access_token),
+        client_token: ms_tok.refresh_token,
+        avatar_path: None,
+        avatar_url: None,
+        skin_path: None,
+        skin_variant: None,
+        remote_user_id: None,
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    Ok(MsPollDto {
+        status: "authorized".to_string(),
+        account: Some(account),
+        message: None,
+    })
+}
+
+/// Saves a local skin PNG to `<data_dir>/skins/<account_id>.png`, and if the account
+/// is an official `AccountKind::Microsoft` account, also uploads it to Mojang/Minecraft Services.
+pub async fn upload_or_save_minecraft_skin(
+    client: &reqwest::Client,
+    account: &mut Account,
+    png_bytes: Vec<u8>,
+    variant: &str,
+    skins_dir: &std::path::Path,
+) -> Result<(), String> {
+    let norm_variant = if variant.eq_ignore_ascii_case("slim") {
+        "slim"
+    } else {
+        "classic"
+    };
+
+    std::fs::create_dir_all(skins_dir).map_err(|e| e.to_string())?;
+    let dest = skins_dir.join(format!("{}.png", account.id));
+    std::fs::write(&dest, &png_bytes).map_err(|e| e.to_string())?;
+
+    if account.kind == AccountKind::Microsoft {
+        let token = account
+            .access_token
+            .as_deref()
+            .ok_or_else(|| "Нет токена доступа Mojang/Microsoft".to_string())?;
+
+        let part = reqwest::multipart::Part::bytes(png_bytes)
+            .file_name("skin.png")
+            .mime_str("image/png")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new()
+            .text("variant", norm_variant.to_string())
+            .part("file", part);
+
+        let resp = client
+            .post("https://api.minecraftservices.com/minecraft/profile/skins")
+            .bearer_auth(token)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("Не удалось загрузить скин на сервер Mojang: {e}"))?;
+
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Mojang отклонил скин: {txt}"));
+        }
+    }
+
+    account.skin_path = Some(dest.to_string_lossy().to_string());
+    account.skin_variant = Some(norm_variant.to_string());
+    Ok(())
 }
 
 #[cfg(test)]

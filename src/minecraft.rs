@@ -653,6 +653,7 @@ pub async fn build_java_launch_plan(
     let mut jvm_extra_auth: Vec<String> = Vec::new();
     let user_type = match account.kind {
         AccountKind::Offline | AccountKind::SkylineCloud => "legacy",
+        AccountKind::Microsoft => "msa",
         AccountKind::ElyBy => {
             send_progress(
                 &tx,

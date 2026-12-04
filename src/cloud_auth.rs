@@ -138,6 +138,8 @@ fn account_from_auth_response(
         client_token: Some(refresh_token),
         avatar_path: None,
         avatar_url: resp.avatar_url.filter(|s| !s.trim().is_empty()),
+        skin_path: None,
+        skin_variant: None,
         remote_user_id: Some(user_id),
         created_at: Utc::now().to_rfc3339(),
     })
@@ -785,6 +787,8 @@ mod tests {
             client_token: None,
             avatar_path: Some(png_path.display().to_string()),
             avatar_url: None,
+            skin_path: None,
+            skin_variant: None,
             remote_user_id: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         };

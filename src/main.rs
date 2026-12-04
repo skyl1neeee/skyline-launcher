@@ -13,6 +13,10 @@ mod modpacks;
 mod mods;
 mod server;
 
+use crate::auth::{
+    ms_poll_device_login, ms_start_device_login, upload_or_save_minecraft_skin, MsDeviceCodeDto,
+};
+
 use auth::{
     create_offline_account, ely_authenticate, ely_invalidate, ely_validate_or_refresh, AuthError,
 };
@@ -606,6 +610,112 @@ async fn pick_account_avatar(
     };
 
     cloud_set_avatar(&client, &data_dir, &mut acc, &src).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(Some(accounts_mutation_dto(&cfg)))
+}
+
+#[tauri::command]
+async fn ms_start_login(state: State<'_, AppState>) -> Result<MsDeviceCodeDto, String> {
+    ms_start_device_login(&state.http)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct MsPollResultDto {
+    status: String,
+    accounts: Option<AccountsMutationDto>,
+    message: Option<String>,
+}
+
+#[tauri::command]
+async fn ms_poll_login(
+    state: State<'_, AppState>,
+    device_code: String,
+) -> Result<MsPollResultDto, String> {
+    let res = ms_poll_device_login(&state.http, &device_code)
+        .await
+        .map_err(|e| e.to_string())?;
+    if res.status == "authorized" {
+        if let Some(mut acc) = res.account {
+            let mut cfg = state
+                .config
+                .lock()
+                .map_err(|_| "Ошибка блокировки".to_string())?;
+            if let Some(prev) = cfg
+                .accounts
+                .iter()
+                .find(|a| a.kind == AccountKind::Microsoft && a.uuid == acc.uuid)
+            {
+                acc.avatar_path = prev.avatar_path.clone();
+                acc.skin_path = prev.skin_path.clone();
+                acc.skin_variant = prev.skin_variant.clone();
+            }
+            cfg.accounts
+                .retain(|a| !(a.kind == AccountKind::Microsoft && a.uuid == acc.uuid));
+            cfg.selected_account_id = Some(acc.id.clone());
+            cfg.accounts.push(acc);
+            save_config(&cfg)?;
+            return Ok(MsPollResultDto {
+                status: "authorized".to_string(),
+                accounts: Some(accounts_mutation_dto(&cfg)),
+                message: None,
+            });
+        }
+    }
+    Ok(MsPollResultDto {
+        status: res.status,
+        accounts: None,
+        message: res.message,
+    })
+}
+
+#[tauri::command]
+async fn pick_and_set_skin(
+    state: State<'_, AppState>,
+    account_id: String,
+    variant: String,
+) -> Result<Option<AccountsMutationDto>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Скин Minecraft (*.png)", &["png"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(src) = picked else {
+        return Ok(None);
+    };
+
+    let png_bytes = tokio::fs::read(&src)
+        .await
+        .map_err(|e| format!("Не удалось прочитать файл скина: {e}"))?;
+
+    let (client, skins_dir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), cfg.data_dir.join("skins"), found)
+    };
+
+    upload_or_save_minecraft_skin(&client, &mut acc, png_bytes, &variant, &skins_dir)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let mut cfg = state
         .config
@@ -2105,6 +2215,9 @@ fn main() {
             delete_account,
             pick_account_avatar,
             clear_account_avatar_cmd,
+            ms_start_login,
+            ms_poll_login,
+            pick_and_set_skin,
             fetch_versions,
             fetch_loaders,
             create_instance,
