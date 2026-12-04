@@ -750,6 +750,91 @@ pub async fn upload_or_save_minecraft_skin(
     Ok(())
 }
 
+/// Fetches the current skin PNG from Ely.by or Mojang/Microsoft for an existing account
+/// and saves it to `<skins_dir>/<account_id>.png`.
+pub async fn fetch_account_skin_from_network(
+    client: &reqwest::Client,
+    account: &mut Account,
+    skins_dir: &std::path::Path,
+) -> Result<bool, String> {
+    let skin_url: Option<String> = match account.kind {
+        AccountKind::ElyBy => Some(format!(
+            "https://skinsystem.ely.by/skins/{}.png",
+            account.username
+        )),
+        AccountKind::Microsoft => {
+            if let Some(token) = account.access_token.as_deref() {
+                if let Ok(resp) = client
+                    .get("https://api.minecraftservices.com/minecraft/profile")
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(prof) = resp.json::<McProfileResp>().await {
+                            if let Some(s) = prof
+                                .skins
+                                .iter()
+                                .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
+                                .or_else(|| prof.skins.first())
+                            {
+                                account.skin_variant = Some(
+                                    if s.variant.eq_ignore_ascii_case("SLIM") {
+                                        "slim".to_string()
+                                    } else {
+                                        "classic".to_string()
+                                    },
+                                );
+                                Some(s.url.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let Some(url) = skin_url else {
+        return Ok(false);
+    };
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать скин: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения скина: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(skins_dir).map_err(|e| e.to_string())?;
+    let dest = skins_dir.join(format!("{}.png", account.id));
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    account.skin_path = Some(dest.to_string_lossy().to_string());
+    if account.skin_variant.is_none() {
+        account.skin_variant = Some("classic".to_string());
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -101,6 +101,14 @@ export function AccountsPage({
   useEffect(() => {
     let cancelled = false;
     accounts.forEach((acc) => {
+      if (!acc.skin_path && (acc.kind === "ElyBy" || acc.kind === "Microsoft")) {
+        api.syncAccountSkin(acc.id).then((dto) => {
+          if (!cancelled && dto) {
+            onAccountsMutated(dto);
+          }
+        }).catch(() => {});
+        return;
+      }
       if (!acc.skin_path) return;
       api.getSkinDataUrl(acc.id).then((dataUrl) => {
         if (cancelled || !dataUrl) return;

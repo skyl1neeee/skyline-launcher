@@ -14,7 +14,8 @@ mod mods;
 mod server;
 
 use crate::auth::{
-    ms_poll_device_login, ms_start_device_login, upload_or_save_minecraft_skin, MsDeviceCodeDto,
+    fetch_account_skin_from_network, ms_poll_device_login, ms_start_device_login,
+    upload_or_save_minecraft_skin, MsDeviceCodeDto,
 };
 
 use auth::{
@@ -759,6 +760,41 @@ fn get_skin_data_url(
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(Some(format!("data:image/png;base64,{b64}")))
+}
+
+#[tauri::command]
+async fn sync_account_skin(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<AccountsMutationDto>, String> {
+    let (client, skins_dir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), cfg.data_dir.join("skins"), found)
+    };
+
+    let updated = fetch_account_skin_from_network(&client, &mut acc, &skins_dir).await?;
+    if !updated {
+        return Ok(None);
+    }
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(Some(accounts_mutation_dto(&cfg)))
 }
 
 #[tauri::command]
@@ -2252,6 +2288,7 @@ fn main() {
             ms_poll_login,
             pick_and_set_skin,
             get_skin_data_url,
+            sync_account_skin,
             fetch_versions,
             fetch_loaders,
             create_instance,

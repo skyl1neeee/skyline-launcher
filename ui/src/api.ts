@@ -100,6 +100,8 @@ export const api = {
     }),
   getSkinDataUrl: (accountId: string) =>
     invoke<string | null>("get_skin_data_url", { accountId }),
+  syncAccountSkin: (accountId: string) =>
+    invoke<AccountsMutationDto | null>("sync_account_skin", { accountId }),
 
   fetchVersions: () => invoke<McVersionEntry[]>("fetch_versions"),
   fetchLoaders: (loader: ModLoader, mcVersion: string) =>
