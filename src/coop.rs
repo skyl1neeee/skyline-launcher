@@ -4,7 +4,7 @@ use igd_next::{PortMappingProtocol, SearchOptions};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWriteExt, copy};
@@ -201,7 +201,6 @@ impl CoopManager {
         let total_conns = Arc::new(AtomicUsize::new(0));
 
         tokio::spawn(async move {
-            let target_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
             loop {
                 tokio::select! {
                     changed = stop_rx.changed() => {
@@ -234,8 +233,14 @@ impl CoopManager {
                                             g.total_connections = tot;
                                         }
                                         tokio::spawn(async move {
-                                            if let Ok(tcp) = TcpStream::connect(target_addr).await {
-                                                let _ = bridge_tcp_and_quic(tcp, &mut send, &mut recv).await;
+                                            match connect_local_game_port(local_port).await {
+                                                Ok(tcp) => {
+                                                    let _ = bridge_tcp_and_quic(tcp, &mut send, &mut recv).await;
+                                                }
+                                                Err(_) => {
+                                                    let _ = send.reset(0u32.into());
+                                                    let _ = recv.stop(0u32.into());
+                                                }
                                             }
                                         });
                                     }
@@ -369,6 +374,17 @@ impl CoopManager {
     }
 }
 
+async fn connect_local_game_port(port: u16) -> Result<TcpStream, std::io::Error> {
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    match TcpStream::connect(v4).await {
+        Ok(s) => Ok(s),
+        Err(v4_err) => {
+            let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+            TcpStream::connect(v6).await.map_err(|_| v4_err)
+        }
+    }
+}
+
 async fn bridge_tcp_and_quic(
     tcp: TcpStream,
     send: &mut iroh::endpoint::SendStream,
@@ -379,11 +395,20 @@ async fn bridge_tcp_and_quic(
 
     let up = async {
         let res = copy(&mut tcp_r, send).await;
-        let _ = send.finish();
+        match &res {
+            Ok(_) => {
+                let _ = send.flush().await;
+                let _ = send.finish();
+            }
+            Err(_) => {
+                let _ = send.reset(0u32.into());
+            }
+        }
         res
     };
     let down = async {
         let res = copy(recv, &mut tcp_w).await;
+        let _ = tcp_w.flush().await;
         let _ = tcp_w.shutdown().await;
         res
     };
@@ -547,6 +572,143 @@ mod tests {
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"HELLO_MINECRAFT");
+
+        join_mgr.stop_join();
+        host_mgr.stop_host();
+    }
+
+    #[tokio::test]
+    async fn p2p_iroh_interactive_keepalive_tunnel() {
+        // Simulates Minecraft keep-alive TCP framing (multiple request/response pairs
+        // over a single open TCP socket WITHOUT calling shutdown between packets).
+        let mc_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mc_port = mc_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mc_listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    while sock.read_exact(&mut len_buf).await.is_ok() {
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut payload = vec![0u8; len];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        let mut reply = Vec::with_capacity(4 + payload.len());
+                        reply.extend_from_slice(b"ACK:");
+                        reply.extend_from_slice(&payload);
+                        let reply_len = (reply.len() as u32).to_be_bytes();
+                        if sock.write_all(&reply_len).await.is_err() {
+                            break;
+                        }
+                        if sock.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let host_mgr = CoopManager::new();
+        let host_st = host_mgr
+            .start_host(mc_port, "InteractiveRoom".into(), "Steve".into(), false)
+            .await
+            .unwrap();
+        let room_code = host_st.room_code.unwrap();
+
+        let join_mgr = CoopManager::new();
+        let join_st = join_mgr.start_join(&room_code, Some(0)).await.unwrap();
+        let local_addr = join_st.local_connect_addr.unwrap();
+
+        let mut client = TcpStream::connect(&local_addr).await.unwrap();
+        let _ = client.set_nodelay(true);
+
+        for msg in [b"MC_HANDSHAKE_STATUS".as_slice(), b"MC_PING_12345".as_slice(), b"MC_PLAY_KEEPALIVE".as_slice()] {
+            let l = (msg.len() as u32).to_be_bytes();
+            client.write_all(&l).await.unwrap();
+            client.write_all(msg).await.unwrap();
+            client.flush().await.unwrap();
+
+            let mut rlen_buf = [0u8; 4];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_exact(&mut rlen_buf),
+            )
+            .await
+            .expect("Timed out waiting for interactive P2P response")
+            .unwrap();
+            let rlen = u32::from_be_bytes(rlen_buf) as usize;
+            let mut rbuf = vec![0u8; rlen];
+            client.read_exact(&mut rbuf).await.unwrap();
+
+            let mut expected = b"ACK:".to_vec();
+            expected.extend_from_slice(msg);
+            assert_eq!(rbuf, expected);
+        }
+
+        let snap = host_mgr.snapshot();
+        assert!(snap.host.active);
+        assert!(snap.host.total_connections >= 1);
+
+        drop(client);
+        join_mgr.stop_join();
+        host_mgr.stop_host();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_p2p_iroh_relay_tunnel() {
+        // Forces NAT traversal strictly through the public Iroh N0 Relay (strips direct IP addrs).
+        let mc_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mc_port = mc_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mc_listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let _ = sock.write_all(&buf[..n]).await;
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let host_mgr = CoopManager::new();
+        let host_st = host_mgr
+            .start_host(mc_port, "RelayRoom".into(), "RelayHost".into(), false)
+            .await
+            .unwrap();
+        let mut ticket = decode_coop_ticket(&host_st.room_code.unwrap()).unwrap();
+        assert!(
+            ticket.relay_url.is_some(),
+            "Iroh endpoint did not acquire a public relay URL within 6s"
+        );
+        // Remove all direct IP addresses so the client MUST route via the public relay server.
+        ticket.addrs.clear();
+        let relay_only_code = encode_coop_ticket(&ticket).unwrap();
+
+        let join_mgr = CoopManager::new();
+        let join_st = join_mgr
+            .start_join(&relay_only_code, Some(0))
+            .await
+            .expect("Failed to connect to host via public Iroh relay");
+        let local_addr = join_st.local_connect_addr.unwrap();
+
+        let mut client = TcpStream::connect(&local_addr).await.unwrap();
+        client.write_all(b"RELAY_PING_OK").await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut resp = [0u8; 13];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_exact(&mut resp),
+        )
+        .await
+        .expect("Timed out waiting for relay-only P2P echo")
+        .unwrap();
+        assert_eq!(&resp, b"RELAY_PING_OK");
 
         join_mgr.stop_join();
         host_mgr.stop_host();

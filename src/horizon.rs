@@ -489,20 +489,9 @@ async fn prepare_horizon_resources_if_needed(
             let _ = t.send(LaunchProgress::Stage(msg));
         }
     };
-    emit(format!("Подготовка игровых данных Minecraft {mc_version} для Horizon..."));
 
-    let (client_jar, server_jar) =
-        crate::minecraft::ensure_vanilla_client_and_server_jars(client, data_dir, mc_version, tx)
-            .await?;
-
-    // Copy client.jar and libraries/manifest into horizon_root/.local/minecraft/<mc_version>
-    // or pass --minecraft-dir and --server-jar to horizon-prepare.exe
-    let prepare_exe = horizon_root.join("horizon-prepare.exe");
-    if !prepare_exe.is_file() {
-        return Ok(());
-    }
-
-    // Ensure pinned Mojang manifest matches research-lock.json (Mojang sometimes republishes 26.3.json)
+    // Ensure pinned Mojang manifest matches research-lock.json BEFORE downloading libraries!
+    // (Mojang republished 26.3.json with different library versions such as lwjgl-freetype 3.4.3-mojang-2.15.0.)
     let lock_val: Option<serde_json::Value> = std::fs::read_to_string(horizon_root.join("research-lock.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -511,6 +500,13 @@ async fn prepare_horizon_resources_if_needed(
         .and_then(|v| v.pointer("/minecraft/java_major").and_then(|x| x.as_u64()))
         .map(|n| n as u32)
         .unwrap_or(25);
+
+    let local_manifest = horizon_root
+        .join(".local")
+        .join("minecraft")
+        .join(mc_version)
+        .join("manifest.json");
+    let mut use_local_manifest = false;
 
     if let Some(pinned_sha1) = lock_val
         .as_ref()
@@ -537,14 +533,9 @@ async fn prepare_horizon_resources_if_needed(
             .join("versions")
             .join(mc_version)
             .join(format!("{mc_version}.json"));
-        let local_manifest = horizon_root
-            .join(".local")
-            .join("minecraft")
-            .join(mc_version)
-            .join("manifest.json");
 
         let ver_ok = sha1_hex(&ver_json).is_some_and(|h| accepted.contains(&h));
-        let local_ok = sha1_hex(&local_manifest).is_some_and(|h| accepted.contains(&h));
+        let mut local_ok = sha1_hex(&local_manifest).is_some_and(|h| accepted.contains(&h));
 
         if !ver_ok && !local_ok {
             emit(format!("Загрузка pinned-манифеста Minecraft {mc_version} для Horizon..."));
@@ -558,12 +549,36 @@ async fn prepare_horizon_resources_if_needed(
                             if let Some(p) = local_manifest.parent() {
                                 let _ = std::fs::create_dir_all(p);
                             }
-                            let _ = std::fs::write(&local_manifest, &bytes);
+                            if std::fs::write(&local_manifest, &bytes).is_ok() {
+                                local_ok = true;
+                            }
                         }
                     }
                 }
             }
         }
+        use_local_manifest = local_ok;
+    }
+
+    emit(format!("Подготовка игровых данных Minecraft {mc_version} для Horizon..."));
+    let manifest_override = if use_local_manifest {
+        Some(local_manifest.as_path())
+    } else {
+        None
+    };
+
+    let (client_jar, server_jar) = crate::minecraft::ensure_vanilla_client_and_server_jars(
+        client,
+        data_dir,
+        mc_version,
+        manifest_override,
+        tx,
+    )
+    .await?;
+
+    let prepare_exe = horizon_root.join("horizon-prepare.exe");
+    if !prepare_exe.is_file() {
+        return Ok(());
     }
 
     // Ensure expected layout for --minecraft-dir: <mc_dir>/versions/<ver>/<ver>.jar & <ver>.json
@@ -592,11 +607,13 @@ async fn prepare_horizon_resources_if_needed(
     let mc_dir = data_dir.to_path_buf();
     let srv = server_jar.clone();
     let tx_clone = tx.cloned();
+    let override_manifest_owned = manifest_override.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut cmd = std::process::Command::new(&prep);
         cmd.current_dir(&root)
             .arg("--prepare")
+            .arg("--complete")
             .arg("--server-jar")
             .arg(&srv)
             .arg("--minecraft-dir")
@@ -606,11 +623,16 @@ async fn prepare_horizon_resources_if_needed(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(ref mpath) = override_manifest_owned {
+            cmd.arg("--version-json").arg(mpath);
+        }
+
         if let Some(bin_dir) = java_bin_dir {
             let cur_path = std::env::var("PATH").unwrap_or_default();
             cmd.env("PATH", format!("{};{}", bin_dir.display(), cur_path));
         }
         if let Some(home_dir) = java_home_dir {
+            cmd.arg("--java-home").arg(&home_dir);
             cmd.env("JAVA_HOME", home_dir);
         }
         #[cfg(target_os = "windows")]
@@ -1031,6 +1053,44 @@ pub async fn install_remote_hmod(
 }
 
 /// Launches Horizon (Rust Minecraft) cleanly inside `instance` working folder with prepared resources.
+fn build_horizon_client_args(res_path: &Path, instance: &Instance, account: &Account) -> Vec<String> {
+    let mut args = vec![
+        "--resources".to_string(),
+        res_path.to_string_lossy().to_string(),
+        "--name".to_string(),
+        account.username.clone(),
+        "--render-distance".to_string(),
+        instance
+            .horizon_render_distance
+            .unwrap_or(12)
+            .clamp(2, 64)
+            .to_string(),
+    ];
+
+    if let (Some(w), Some(h)) = (instance.window_width, instance.window_height) {
+        args.push("--width".to_string());
+        args.push(w.to_string());
+        args.push("--height".to_string());
+        args.push(h.to_string());
+    }
+    if instance.horizon_creative {
+        args.push("--creative".to_string());
+    }
+    if let Some(ref world) = instance.horizon_world {
+        if !world.trim().is_empty() {
+            args.push("--world".to_string());
+            args.push(world.trim().to_string());
+        }
+    }
+    if let Some(ref server) = instance.auto_server {
+        if !server.trim().is_empty() {
+            args.push("--server".to_string());
+            args.push(server.trim().to_string());
+        }
+    }
+    args
+}
+
 pub async fn launch_horizon_instance(
     client: &Client,
     data_dir: PathBuf,
@@ -1131,85 +1191,85 @@ pub async fn launch_horizon_instance(
         account.username
     )));
 
-    let mut args = vec![
-        "--resources".to_string(),
-        res_path.to_string_lossy().to_string(),
-        "--name".to_string(),
-        account.username.clone(),
-        "--render-distance".to_string(),
-        instance
-            .horizon_render_distance
-            .unwrap_or(12)
-            .clamp(2, 64)
-            .to_string(),
-    ];
-
-    if let (Some(w), Some(h)) = (instance.window_width, instance.window_height) {
-        args.push("--width".to_string());
-        args.push(w.to_string());
-        args.push("--height".to_string());
-        args.push(h.to_string());
-    }
-    if instance.horizon_creative {
-        args.push("--creative".to_string());
-    }
-    if let Some(ref world) = instance.horizon_world {
-        if !world.trim().is_empty() {
-            args.push("--world".to_string());
-            args.push(world.trim().to_string());
-        }
-    }
-    if let Some(ref server) = instance.auto_server {
-        if !server.trim().is_empty() {
-            args.push("--server".to_string());
-            args.push(server.trim().to_string());
-        }
-    }
+    let args = build_horizon_client_args(&res_path, &instance, &account);
 
     let inst_clone = inst_dir.clone();
     let tx_clone = tx.clone();
 
-    let status = tokio::task::spawn_blocking(move || -> Result<std::process::ExitStatus, String> {
-        let mut cmd = std::process::Command::new(&client_exe);
-        cmd.current_dir(&inst_clone)
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    let (status, tail) =
+        tokio::task::spawn_blocking(move || -> Result<(std::process::ExitStatus, String), String> {
+            let mut cmd = std::process::Command::new(&client_exe);
+            cmd.current_dir(&inst_clone)
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
+            let recent_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
-        if let Some(out) = child.stdout.take() {
-            let t = tx_clone.clone();
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = t.send(LaunchProgress::Log(line));
-                }
+            let out_h = child.stdout.take().map(|out| {
+                let t = tx_clone.clone();
+                let rec = recent_lines.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        let _ = t.send(LaunchProgress::Log(line.clone()));
+                        if !line.trim().is_empty() {
+                            if let Ok(mut g) = rec.lock() {
+                                g.push(line);
+                                if g.len() > 8 {
+                                    g.remove(0);
+                                }
+                            }
+                        }
+                    }
+                })
             });
-        }
-        if let Some(err) = child.stderr.take() {
-            let t = tx_clone;
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
-                }
+            let err_h = child.stderr.take().map(|err| {
+                let t = tx_clone;
+                let rec = recent_lines.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                        let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
+                        if !line.trim().is_empty() {
+                            if let Ok(mut g) = rec.lock() {
+                                g.push(line);
+                                if g.len() > 8 {
+                                    g.remove(0);
+                                }
+                            }
+                        }
+                    }
+                })
             });
-        }
-        child
-            .wait()
-            .map_err(|e| format!("Ошибка процесса Horizon: {e}"))
-    })
-    .await
-    .map_err(|e| format!("Ошибка задачи Horizon: {e}"))??;
+            let st = child
+                .wait()
+                .map_err(|e| format!("Ошибка процесса Horizon: {e}"))?;
+            if let Some(h) = out_h {
+                let _ = h.join();
+            }
+            if let Some(h) = err_h {
+                let _ = h.join();
+            }
+            let tail = recent_lines
+                .lock()
+                .map(|g| g.join(" | "))
+                .unwrap_or_default();
+            Ok((st, tail))
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи Horizon: {e}"))??;
 
     if status.success() {
         Ok(())
-    } else {
+    } else if tail.is_empty() {
         Err(format!("Horizon завершился с кодом {:?}", status.code()))
+    } else {
+        Err(format!("Horizon завершился с кодом {:?}: {tail}", status.code()))
     }
 }
 
@@ -1243,5 +1303,116 @@ mod tests {
         assert_eq!(loaded.minimap_shape, "round");
         assert_eq!(loaded.zoom_level, 8);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires installed Horizon binary + Mojang download on host"]
+    async fn live_horizon_prepare_and_client_smoke() {
+        let data_dir = crate::models::default_data_dir();
+        let horizon_root = resolve_horizon_root(&data_dir, Some("nightly"))
+            .or_else(|| resolve_horizon_root(&data_dir, None))
+            .expect("Expected installed horizon-client.exe in default data dir or workspace");
+
+        let client = Client::builder()
+            .user_agent("SkylineLauncher/0.3")
+            .build()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let mc_ver = read_mc_version_from_horizon_root(&horizon_root);
+        prepare_horizon_resources_if_needed(&client, &data_dir, &horizon_root, &mc_ver, Some(&tx))
+            .await
+            .expect("prepare_horizon_resources_if_needed failed");
+
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                LaunchProgress::Stage(s) => println!("[horizon-stage] {s}"),
+                LaunchProgress::Log(l) => println!("[horizon-log] {l}"),
+                LaunchProgress::Progress { label, current, total } => {
+                    println!("[horizon-progress] {label}: {current}/{total}")
+                }
+            }
+        }
+
+        assert!(
+            has_prepared_resources(&horizon_root, &mc_ver),
+            "Expected prepared Horizon resources under {}",
+            horizon_root.display()
+        );
+        let lz4_jar = data_dir
+            .join("libraries")
+            .join("at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar");
+        assert!(
+            lz4_jar.is_file(),
+            "Expected lz4-java-1.10.1.jar to be downloaded at {}",
+            lz4_jar.display()
+        );
+        let check_out = std::process::Command::new(horizon_root.join("horizon-prepare.exe"))
+            .arg("--check")
+            .arg("--root")
+            .arg(&horizon_root)
+            .output()
+            .expect("Failed to run horizon-prepare.exe --check");
+        assert!(
+            check_out.status.success(),
+            "horizon-prepare.exe --check failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&check_out.stdout),
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+
+        let res_path = horizon_root
+            .join(".local")
+            .join("horizon-client")
+            .join(&mc_ver);
+        let temp_inst = std::env::temp_dir().join(format!(
+            "skyline-horizon-smoke-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_inst).unwrap();
+        let smoke_report = temp_inst.join("smoke.json");
+
+        let mut inst = crate::config::create_instance_record(
+            "Horizon Smoke".to_string(),
+            mc_ver.clone(),
+            crate::models::ModLoader::Vanilla,
+            None,
+            2048,
+            crate::models::GameEngine::RustHorizon,
+            Some("nightly".to_string()),
+        );
+        inst.horizon_render_distance = Some(4);
+        inst.window_width = Some(640);
+        inst.window_height = Some(360);
+        inst.horizon_world = Some("SmokeWorld".to_string());
+        let account = crate::auth::create_offline_account("HorizonTester").unwrap();
+
+        let mut args = build_horizon_client_args(&res_path, &inst, &account);
+        args.push("--frames".to_string());
+        args.push("15".to_string());
+        args.push("--smoke-report".to_string());
+        args.push(smoke_report.to_string_lossy().to_string());
+
+        let client_exe = horizon_root.join("horizon-client.exe");
+        let output = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&client_exe);
+            cmd.current_dir(&temp_inst).args(&args);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+        })
+        .await
+        .unwrap()
+        .expect("Failed to execute horizon-client.exe");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        println!("horizon-client exit: {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}", output.status.code());
+        assert!(
+            output.status.success(),
+            "horizon-client.exe exited with {:?}: {stderr}",
+            output.status.code()
+        );
+        assert!(smoke_report.is_file(), "Expected horizon-client smoke report JSON");
+        let _ = std::fs::remove_dir_all(smoke_report.parent().unwrap());
     }
 }

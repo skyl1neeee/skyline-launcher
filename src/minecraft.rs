@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc::Sender, Arc};
+use std::sync::{mpsc::Sender, Arc, Mutex};
 use tokio::sync::Semaphore;
 
 #[cfg(target_os = "windows")]
@@ -330,13 +330,15 @@ pub async fn ensure_vanilla_client_and_server_jars(
     client: &Client,
     data_dir: &Path,
     mc_version: &str,
+    override_json: Option<&Path>,
     tx: Option<&Sender<LaunchProgress>>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let (dummy_tx, _dummy_rx) = std::sync::mpsc::channel::<LaunchProgress>();
     let log_tx = tx.unwrap_or(&dummy_tx);
 
     let json_path = ensure_vanilla_json(client, data_dir, mc_version).await?;
-    let txt = tokio::fs::read_to_string(&json_path)
+    let active_json = override_json.filter(|p| p.is_file()).unwrap_or(&json_path);
+    let txt = tokio::fs::read_to_string(active_json)
         .await
         .map_err(|e| format!("Ошибка чтения {mc_version}.json: {e}"))?;
     let vjson: VersionJson = serde_json::from_str(&txt)
@@ -355,7 +357,11 @@ pub async fn ensure_vanilla_client_and_server_jars(
         return Err(format!("Серверный JAR недоступен для Minecraft {mc_version}."));
     }
 
-    let chain = load_version_chain(data_dir, mc_version)?;
+    let chain = if active_json == json_path {
+        load_version_chain(data_dir, mc_version)?
+    } else {
+        vec![vjson]
+    };
     let natives_dir = ver_dir.join("natives");
     let _ = tokio::fs::create_dir_all(&natives_dir).await;
     let _ = prepare_libraries(client, data_dir, &chain, &natives_dir, false, log_tx).await?;
@@ -428,13 +434,23 @@ pub async fn download_instance_files(
     Ok(())
 }
 
-pub async fn prepare_and_launch(
+#[derive(Debug, Clone)]
+pub struct PreparedJavaLaunch {
+    pub java_exe: PathBuf,
+    pub inst_dir: PathBuf,
+    pub jvm_args: Vec<String>,
+    pub main_class: String,
+    pub game_args: Vec<String>,
+    pub required_java: u32,
+}
+
+pub async fn build_java_launch_plan(
     client: Client,
     data_dir: PathBuf,
     instance: Instance,
     account: Account,
     tx: Sender<LaunchProgress>,
-) -> Result<(), String> {
+) -> Result<PreparedJavaLaunch, String> {
     let inst_dir = instance_dir(&data_dir, &instance);
     tokio::fs::create_dir_all(&inst_dir)
         .await
@@ -713,6 +729,25 @@ pub async fn prepare_and_launch(
         }
     }
 
+    Ok(PreparedJavaLaunch {
+        java_exe,
+        inst_dir,
+        jvm_args,
+        main_class,
+        game_args,
+        required_java,
+    })
+}
+
+pub async fn prepare_and_launch(
+    client: Client,
+    data_dir: PathBuf,
+    instance: Instance,
+    account: Account,
+    tx: Sender<LaunchProgress>,
+) -> Result<(), String> {
+    let plan = build_java_launch_plan(client, data_dir, instance.clone(), account.clone(), tx.clone()).await?;
+
     // 11. Spawn Minecraft process and stream output
     send_progress(
         &tx,
@@ -730,11 +765,11 @@ pub async fn prepare_and_launch(
         )),
     );
 
-    let mut cmd = std::process::Command::new(&java_exe);
-    cmd.current_dir(&inst_dir)
-        .args(&jvm_args)
-        .arg(&main_class)
-        .args(&game_args)
+    let mut cmd = std::process::Command::new(&plan.java_exe);
+    cmd.current_dir(&plan.inst_dir)
+        .args(&plan.jvm_args)
+        .arg(&plan.main_class)
+        .args(&plan.game_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -744,39 +779,70 @@ pub async fn prepare_and_launch(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить процесс Java: {e}"))?;
+    let recent_lines = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    if let Some(stdout) = child.stdout.take() {
+    let out_h = child.stdout.take().map(|stdout| {
         let tx_out = tx.clone();
+        let rec = recent_lines.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                let _ = tx_out.send(LaunchProgress::Log(line));
+                let _ = tx_out.send(LaunchProgress::Log(line.clone()));
+                if !line.trim().is_empty() {
+                    if let Ok(mut g) = rec.lock() {
+                        g.push(line);
+                        if g.len() > 8 {
+                            g.remove(0);
+                        }
+                    }
+                }
             }
-        });
-    }
+        })
+    });
 
-    if let Some(stderr) = child.stderr.take() {
+    let err_h = child.stderr.take().map(|stderr| {
         let tx_err = tx.clone();
+        let rec = recent_lines.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 let _ = tx_err.send(LaunchProgress::Log(format!("[STDERR] {line}")));
+                if !line.trim().is_empty() {
+                    if let Ok(mut g) = rec.lock() {
+                        g.push(line);
+                        if g.len() > 8 {
+                            g.remove(0);
+                        }
+                    }
+                }
             }
-        });
-    }
+        })
+    });
 
     let status = tokio::task::spawn_blocking(move || child.wait())
         .await
         .map_err(|e| format!("Ошибка ожидания процесса игры: {e}"))?
         .map_err(|e| format!("Ошибка процесса игры: {e}"))?;
 
+    if let Some(h) = out_h {
+        let _ = h.join();
+    }
+    if let Some(h) = err_h {
+        let _ = h.join();
+    }
+
     if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "Minecraft завершился с кодом {:?}",
-            status.code()
-        ))
+        let tail = recent_lines
+            .lock()
+            .map(|g| g.join(" | "))
+            .unwrap_or_default();
+        if tail.is_empty() {
+            Err(format!("Minecraft завершился с кодом {:?}", status.code()))
+        } else {
+            Err(format!("Minecraft завершился с кодом {:?}: {tail}", status.code()))
+        }
     }
 }
 
@@ -1791,5 +1857,123 @@ mod tests {
         println!("Live smoke installed {} mod files: {:?}", scanned.len(), installed);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[ignore = "Launches real Minecraft Java Edition (Vanilla + Fabric) via java.exe"]
+    async fn live_java_launch_boots_cleanly() {
+        let data_dir = crate::models::default_data_dir();
+        let client = Client::builder()
+            .user_agent("SkylineLauncher/0.3")
+            .build()
+            .unwrap();
+        let account = crate::auth::create_offline_account("SkylineTest").unwrap();
+
+        for (label, loader, loader_ver) in [
+            ("Vanilla 1.21.4", ModLoader::Vanilla, None),
+            ("Fabric 1.21.4", ModLoader::Fabric, Some("0.20.1".to_string())),
+        ] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut inst = crate::config::create_instance_record(
+                format!("__test_boot_{}", uuid::Uuid::new_v4().simple()),
+                "1.21.4".to_string(),
+                loader,
+                loader_ver,
+                2048,
+                crate::models::GameEngine::Java,
+                None,
+            );
+            inst.window_width = Some(640);
+            inst.window_height = Some(360);
+
+            let plan = build_java_launch_plan(
+                client.clone(),
+                data_dir.clone(),
+                inst.clone(),
+                account.clone(),
+                tx,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} launch plan failed: {e}"));
+
+            let mut cmd = std::process::Command::new(&plan.java_exe);
+            cmd.current_dir(&plan.inst_dir)
+                .args(&plan.jvm_args)
+                .arg(&plan.main_class)
+                .args(&plan.game_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let mut child = cmd
+                .spawn()
+                .unwrap_or_else(|e| panic!("{label} failed to spawn java.exe: {e}"));
+
+            let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+            let out_logs = logs.clone();
+            if let Some(out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        if let Ok(mut g) = out_logs.lock() {
+                            g.push(line);
+                        }
+                    }
+                });
+            }
+            let err_logs = logs.clone();
+            if let Some(err) = child.stderr.take() {
+                std::thread::spawn(move || {
+                    for line in BufReader::new(err).lines().map_while(Result::ok) {
+                        if let Ok(mut g) = err_logs.lock() {
+                            g.push(format!("[STDERR] {line}"));
+                        }
+                    }
+                });
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+            loop {
+                {
+                    let g = logs.lock().unwrap();
+                    let joined = g.join("\n");
+                    if joined.contains("ClassNotFoundException")
+                        || joined.contains("NoClassDefFoundError")
+                        || joined.contains("Could not find or load main class")
+                        || joined.contains("EXCEPTION_ACCESS_VIOLATION")
+                        || joined.contains("UnsatisfiedLinkError")
+                    {
+                        let _ = child.kill();
+                        panic!("{label} fatal Java error in logs:\n{joined}");
+                    }
+                    let fabric_ok = loader != ModLoader::Fabric || joined.contains("FabricLoader") || joined.contains("Loading Minecraft 1.21.4 with Fabric Loader");
+                    if fabric_ok && (joined.contains("Setting user:") || joined.contains("Backend library: LWJGL")) {
+                        break;
+                    }
+                }
+                if let Some(status) = child.try_wait().unwrap() {
+                    let g = logs.lock().unwrap();
+                    panic!(
+                        "{label} exited prematurely with {:?}. Logs:\n{}",
+                        status.code(),
+                        g.join("\n")
+                    );
+                }
+                if std::time::Instant::now() >= deadline {
+                    let g = logs.lock().unwrap();
+                    let _ = child.kill();
+                    panic!("{label} timed out waiting for Minecraft boot. Logs:\n{}", g.join("\n"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+
+            println!("{label} booted cleanly with Java {}! Sample logs:", plan.required_java);
+            for line in logs.lock().unwrap().iter().take(12) {
+                println!("  {line}");
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&plan.inst_dir);
+        }
     }
 }
