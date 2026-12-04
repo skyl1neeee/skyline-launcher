@@ -392,7 +392,7 @@ pub async fn ensure_authlib_injector(
     Ok((jar_path, prefetched_b64))
 }
 
-const MS_CLIENT_ID: &str = "00000000402b5328";
+const MS_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsDeviceCodeDto {
