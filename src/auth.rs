@@ -460,9 +460,20 @@ struct McLoginResp {
 }
 
 #[derive(Debug, Deserialize)]
+struct McSkinResp {
+    url: String,
+    #[serde(default)]
+    variant: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct McProfileResp {
     id: String,
     name: String,
+    #[serde(default)]
+    skins: Vec<McSkinResp>,
 }
 
 /// Starts Microsoft OAuth 2.0 Device Code Flow for Minecraft (Mojang) login.
@@ -500,6 +511,7 @@ pub async fn ms_start_device_login(client: &reqwest::Client) -> Result<MsDeviceC
 pub async fn ms_poll_device_login(
     client: &reqwest::Client,
     device_code: &str,
+    skins_dir: &std::path::Path,
 ) -> Result<MsPollDto, String> {
     let resp = client
         .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
@@ -632,8 +644,39 @@ pub async fn ms_poll_device_login(
         .await
         .map_err(|e| format!("Некорректный профиль Minecraft: {e}"))?;
 
+    let acc_id = Uuid::new_v4().to_string();
+    let mut skin_path: Option<String> = None;
+    let mut skin_variant: Option<String> = None;
+
+    if let Some(active_skin) = prof
+        .skins
+        .iter()
+        .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
+        .or_else(|| prof.skins.first())
+    {
+        if let Ok(resp) = client.get(&active_skin.url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if std::fs::create_dir_all(skins_dir).is_ok() {
+                        let dest = skins_dir.join(format!("{acc_id}.png"));
+                        if std::fs::write(&dest, &bytes).is_ok() {
+                            skin_path = Some(dest.to_string_lossy().to_string());
+                            skin_variant = Some(
+                                if active_skin.variant.eq_ignore_ascii_case("SLIM") {
+                                    "slim".to_string()
+                                } else {
+                                    "classic".to_string()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let account = Account {
-        id: Uuid::new_v4().to_string(),
+        id: acc_id,
         kind: AccountKind::Microsoft,
         username: prof.name,
         uuid: prof.id.replace('-', "").to_lowercase(),
@@ -642,8 +685,8 @@ pub async fn ms_poll_device_login(
         client_token: ms_tok.refresh_token,
         avatar_path: None,
         avatar_url: None,
-        skin_path: None,
-        skin_variant: None,
+        skin_path,
+        skin_variant,
         remote_user_id: None,
         created_at: Utc::now().to_rfc3339(),
     };

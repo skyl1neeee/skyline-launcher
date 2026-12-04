@@ -641,7 +641,14 @@ async fn ms_poll_login(
     state: State<'_, AppState>,
     device_code: String,
 ) -> Result<MsPollResultDto, String> {
-    let res = ms_poll_device_login(&state.http, &device_code)
+    let skins_dir = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        cfg.data_dir.join("skins")
+    };
+    let res = ms_poll_device_login(&state.http, &device_code, &skins_dir)
         .await
         .map_err(|e| e.to_string())?;
     if res.status == "authorized" {
@@ -726,6 +733,32 @@ async fn pick_and_set_skin(
     }
     save_config(&cfg)?;
     Ok(Some(accounts_mutation_dto(&cfg)))
+}
+
+#[tauri::command]
+fn get_skin_data_url(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<String>, String> {
+    let skin_path = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        cfg.accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.skin_path.clone())
+    };
+    let Some(path) = skin_path else {
+        return Ok(None);
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(Some(format!("data:image/png;base64,{b64}")))
 }
 
 #[tauri::command]
@@ -2218,6 +2251,7 @@ fn main() {
             ms_start_login,
             ms_poll_login,
             pick_and_set_skin,
+            get_skin_data_url,
             fetch_versions,
             fetch_loaders,
             create_instance,

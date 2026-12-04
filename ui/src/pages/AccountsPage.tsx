@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Camera,
@@ -89,13 +89,50 @@ export function AccountsPage({
   } | null>(null);
   const [msBusy, setMsBusy] = useState(false);
   const [msError, setMsError] = useState<string | null>(null);
+  const [showAddAccount, setShowAddAccount] = useState<boolean>(accounts.length === 0);
+  const [skinHeads, setSkinHeads] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (accounts.length === 0) {
+      setShowAddAccount(true);
+    }
+  }, [accounts.length]);
+
+  useEffect(() => {
+    let cancelled = false;
+    accounts.forEach((acc) => {
+      if (!acc.skin_path) return;
+      api.getSkinDataUrl(acc.id).then((dataUrl) => {
+        if (cancelled || !dataUrl) return;
+        const img = new Image();
+        img.onload = () => {
+          if (cancelled) return;
+          const canvas = document.createElement("canvas");
+          canvas.width = 64;
+          canvas.height = 64;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return;
+          ctx.imageSmoothingEnabled = false;
+          // Base head (8,8,8,8) + helmet overlay (40,8,8,8)
+          ctx.drawImage(img, 8, 8, 8, 8, 0, 0, 64, 64);
+          ctx.drawImage(img, 40, 8, 8, 8, 0, 0, 64, 64);
+          const headUrl = canvas.toDataURL("image/png");
+          setSkinHeads((prev) => ({ ...prev, [acc.id]: headUrl }));
+        };
+        img.src = dataUrl;
+      }).catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [accounts]);
 
   const activeAccount =
     accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
 
   const getAvatarSrc = (acc: Account | null): string | null => {
     if (!acc) return null;
-    return avatarDataUrls[acc.id] || acc.avatar_url || null;
+    return avatarDataUrls[acc.id] || skinHeads[acc.id] || acc.avatar_url || null;
   };
 
   const rollNickname = () => {
@@ -404,6 +441,36 @@ export function AccountsPage({
           </div>
         </SpotlightCard>
       )}
+
+      {/* Add Account Toggle / Auth Forms */}
+      {accounts.length > 0 && !showAddAccount ? (
+        <div style={{ display: "flex", justifyContent: "flex-start" }}>
+          <MagneticButton
+            className="studio-btn studio-btn-jade"
+            style={{ padding: "11px 18px", fontSize: 13.5 }}
+            onClick={() => setShowAddAccount(true)}
+          >
+            <UserPlus size={16} />
+            Добавить аккаунт
+          </MagneticButton>
+        </div>
+      ) : (
+        <>
+          {accounts.length > 0 && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div className="font-mono" style={{ fontSize: 11, color: "var(--text-secondary)", letterSpacing: "0.08em" }}>
+                ДОБАВЛЕНИЕ НОВОГО АККАУНТА
+              </div>
+              <button
+                type="button"
+                className="studio-btn"
+                style={{ padding: "7px 12px", fontSize: 12 }}
+                onClick={() => setShowAddAccount(false)}
+              >
+                Скрыть
+              </button>
+            </div>
+          )}
 
       {/* Primary Cloud Auth Card (Supabase Remote DB) */}
       <SpotlightCard
@@ -902,6 +969,9 @@ export function AccountsPage({
           </div>
         </SpotlightCard>
       </div>
+
+        </>
+      )}
 
       {/* Saved Accounts List */}
       <div>

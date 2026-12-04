@@ -98,6 +98,8 @@ export const api = {
       accountId,
       variant,
     }),
+  getSkinDataUrl: (accountId: string) =>
+    invoke<string | null>("get_skin_data_url", { accountId }),
 
   fetchVersions: () => invoke<McVersionEntry[]>("fetch_versions"),
   fetchLoaders: (loader: ModLoader, mcVersion: string) =>
