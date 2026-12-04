@@ -11,6 +11,7 @@ mod minecraft;
 mod models;
 mod modpacks;
 mod mods;
+mod server;
 
 use auth::{
     create_offline_account, ely_authenticate, ely_invalidate, ely_validate_or_refresh, AuthError,
@@ -29,7 +30,11 @@ use config::{
     create_instance_record, instance_dir, instance_mods_dir, load_config, open_in_explorer,
     save_config,
 };
-use coop::{probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager, CoopStateDto};
+use coop::{
+    decode_coop_ticket, probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager,
+    CoopStateDto, CoopTicket,
+};
+use server::{LocalServerStatus, ServerManager, StartServerRequest};
 use discovery::{
     import_build_folders, import_version_into_data_dir, scan_pc_minecraft, DiscoveredBuild,
     DiscoveredMinecraftDto, DiscoveredVersion,
@@ -74,6 +79,7 @@ struct AppState {
     config: Arc<Mutex<LauncherConfig>>,
     is_launching: Arc<AtomicBool>,
     coop: Arc<CoopManager>,
+    server: Arc<ServerManager>,
 }
 
 #[derive(Serialize)]
@@ -87,6 +93,7 @@ struct InitialStateDto {
     horizon_local_available: bool,
     horizon_local_mc_version: Option<String>,
     coop_state: CoopStateDto,
+    server_state: LocalServerStatus,
     avatar_data_urls: HashMap<String, String>,
 }
 
@@ -113,6 +120,7 @@ fn build_initial_state_dto(
             .unwrap_or_else(|| "26.3".to_string())
     });
     let coop_state = state.coop.snapshot();
+    let server_state = state.server.snapshot();
     let avatar_data_urls = collect_avatar_data_urls(&cfg.accounts);
 
     InitialStateDto {
@@ -125,6 +133,7 @@ fn build_initial_state_dto(
         horizon_local_available,
         horizon_local_mc_version,
         coop_state,
+        server_state,
         avatar_data_urls,
     }
 }
@@ -1174,22 +1183,44 @@ async fn launch_instance(
 
         let (ltx, lrx) = mpsc::channel::<LaunchProgress>();
         let app_fwd = app.clone();
+        let flag_fwd = launching_flag.clone();
+        let started_announced = Arc::new(AtomicBool::new(false));
+        let started_fwd = started_announced.clone();
         std::thread::spawn(move || {
             while let Ok(msg) = lrx.recv() {
-                let ev = match msg {
-                    LaunchProgress::Stage(stage) => LaunchEventDto::Stage { stage },
+                match msg {
+                    LaunchProgress::Stage(stage) => {
+                        let _ = app_fwd.emit("launch-event", LaunchEventDto::Stage { stage });
+                    }
                     LaunchProgress::Progress {
                         label,
                         current,
                         total,
-                    } => LaunchEventDto::Progress {
-                        label,
-                        current,
-                        total,
-                    },
-                    LaunchProgress::Log(line) => LaunchEventDto::Log { line },
-                };
-                let _ = app_fwd.emit("launch-event", ev);
+                    } => {
+                        let _ = app_fwd.emit(
+                            "launch-event",
+                            LaunchEventDto::Progress {
+                                label,
+                                current,
+                                total,
+                            },
+                        );
+                    }
+                    LaunchProgress::Log(line) => {
+                        let _ = app_fwd.emit("launch-event", LaunchEventDto::Log { line });
+                    }
+                    LaunchProgress::Started => {
+                        started_fwd.store(true, Ordering::SeqCst);
+                        flag_fwd.store(false, Ordering::SeqCst);
+                        let _ = app_fwd.emit(
+                            "launch-event",
+                            LaunchEventDto::Finished {
+                                ok: true,
+                                message: "Игра запущена! При необходимости можно запустить ещё окно.".to_string(),
+                            },
+                        );
+                    }
+                }
             }
         });
 
@@ -1201,11 +1232,20 @@ async fn launch_instance(
                 prepare_and_launch(client, data_dir, instance, active_account, ltx).await
             }
         };
+        let was_started = started_announced.load(Ordering::SeqCst);
         match res {
-            Ok(()) => emit_ev(LaunchEventDto::Finished {
-                ok: true,
-                message: "Игра завершилась корректно.".to_string(),
-            }),
+            Ok(()) => {
+                if was_started {
+                    emit_ev(LaunchEventDto::Log {
+                        line: "[Лаунчер] Окно игры закрыто.".to_string(),
+                    });
+                } else {
+                    emit_ev(LaunchEventDto::Finished {
+                        ok: true,
+                        message: "Игра завершилась корректно.".to_string(),
+                    });
+                }
+            }
             Err(e) => emit_ev(LaunchEventDto::Finished {
                 ok: false,
                 message: e,
@@ -1258,6 +1298,7 @@ async fn download_horizon_build_cmd(
                     LaunchEventDto::Progress { label, current, total }
                 }
                 LaunchProgress::Log(line) => LaunchEventDto::Log { line },
+                LaunchProgress::Started => continue,
             };
             let _ = app_fwd.emit("launch-event", ev);
         }
@@ -1306,6 +1347,7 @@ async fn download_java_version_files(
                     LaunchEventDto::Progress { label, current, total }
                 }
                 LaunchProgress::Log(line) => LaunchEventDto::Log { line },
+                LaunchProgress::Started => continue,
             };
             let _ = app_fwd.emit("launch-event", ev);
         }
@@ -1781,11 +1823,19 @@ async fn coop_probe_ports() -> Vec<u16> {
 }
 
 #[tauri::command]
+fn coop_decode_ticket(room_code: String) -> Result<CoopTicket, String> {
+    decode_coop_ticket(&room_code)
+}
+
+#[tauri::command]
 async fn coop_start_host(
     state: State<'_, AppState>,
     local_port: u16,
     room_name: String,
     try_upnp: bool,
+    mc_version: Option<String>,
+    engine: Option<String>,
+    loader: Option<String>,
 ) -> Result<CoopHostStatus, String> {
     let host_nick = {
         let cfg = state
@@ -1800,8 +1850,106 @@ async fn coop_start_host(
     };
     state
         .coop
-        .start_host(local_port, room_name, host_nick, try_upnp)
+        .start_host_with_meta(
+            local_port,
+            room_name,
+            host_nick,
+            try_upnp,
+            mc_version,
+            engine,
+            loader,
+            true,
+        )
         .await
+}
+
+#[derive(Serialize)]
+struct ServerAndCoopDto {
+    server: LocalServerStatus,
+    coop: CoopStateDto,
+}
+
+#[tauri::command]
+fn server_get_state(state: State<'_, AppState>) -> LocalServerStatus {
+    state.server.snapshot()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn server_start_and_host(
+    state: State<'_, AppState>,
+    engine: GameEngine,
+    mc_version: String,
+    loader: ModLoader,
+    loader_version: Option<String>,
+    horizon_channel: Option<String>,
+    room_name: String,
+    world_name: String,
+    port: u16,
+    memory_mb: u32,
+    online_mode: bool,
+    try_upnp: bool,
+    source_instance_id: Option<String>,
+    copy_mods: bool,
+) -> Result<ServerAndCoopDto, String> {
+    let (data_dir, host_nick, mods_source_dir) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let nick = cfg
+            .selected_account_id
+            .as_ref()
+            .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
+            .map(|a| a.username.clone())
+            .unwrap_or_else(|| "SkylinePlayer".to_string());
+        let mods_dir = source_instance_id
+            .as_deref()
+            .and_then(|id| cfg.instances.iter().find(|i| i.id == id))
+            .map(|inst| instance_mods_dir(&cfg.data_dir, inst));
+        (cfg.data_dir.clone(), nick, mods_dir)
+    };
+
+    let req = StartServerRequest {
+        engine,
+        mc_version,
+        loader,
+        loader_version,
+        horizon_channel,
+        room_name,
+        world_name,
+        port,
+        memory_mb,
+        online_mode,
+        try_upnp,
+        mods_source_dir,
+        copy_mods,
+    };
+
+    let (server, _host) = state
+        .server
+        .start_and_host(&state.http, &data_dir, &state.coop, req, host_nick)
+        .await?;
+    Ok(ServerAndCoopDto {
+        server,
+        coop: state.coop.snapshot(),
+    })
+}
+
+#[tauri::command]
+fn server_stop(state: State<'_, AppState>) -> ServerAndCoopDto {
+    state.server.stop_server();
+    state.coop.stop_host();
+    ServerAndCoopDto {
+        server: state.server.snapshot(),
+        coop: state.coop.snapshot(),
+    }
+}
+
+#[tauri::command]
+fn server_send_command(state: State<'_, AppState>, command: String) -> Result<LocalServerStatus, String> {
+    state.server.send_command(&command)?;
+    Ok(state.server.snapshot())
 }
 
 #[tauri::command]
@@ -1892,17 +2040,23 @@ fn import_discovered_build(
 
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.3.5")
+        .user_agent("skyline-launcher/0.4.0")
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();
+
+    let coop_mgr = Arc::new(CoopManager::new());
+    let server_mgr = Arc::new(ServerManager::new());
+    let coop_cleanup = coop_mgr.clone();
+    let server_cleanup = server_mgr.clone();
 
     tauri::Builder::default()
         .manage(AppState {
             http,
             config: Arc::new(Mutex::new(config)),
             is_launching: Arc::new(AtomicBool::new(false)),
-            coop: Arc::new(CoopManager::new()),
+            coop: coop_mgr,
+            server: server_mgr,
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
@@ -1965,11 +2119,23 @@ fn main() {
             toggle_friend_favorite,
             coop_get_state,
             coop_probe_ports,
+            coop_decode_ticket,
             coop_start_host,
             coop_stop_host,
             coop_start_join,
             coop_stop_join,
+            server_get_state,
+            server_start_and_host,
+            server_stop,
+            server_send_command,
         ])
-        .run(tauri::generate_context!())
-        .expect("Ошибка запуска Tauri приложения");
+        .build(tauri::generate_context!())
+        .expect("Ошибка сборки Tauri приложения")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                server_cleanup.stop_server();
+                coop_cleanup.stop_host();
+                coop_cleanup.stop_join();
+            }
+        });
 }

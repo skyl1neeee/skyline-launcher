@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 static PAYLOAD_ZIP: &[u8] = include_bytes!("../../dist/payload.zip");
 
-const APP_VERSION: &str = "0.3.6";
+const APP_VERSION: &str = "0.4.0";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IDC_PATH_EDIT: isize = 101;
@@ -331,6 +331,13 @@ fn perform_install<F>(opts: &InstallOptions, mut on_progress: F) -> Result<PathB
 where
     F: FnMut(u32, String),
 {
+    on_progress(2, "Закрытие запущенного лаунчера...".to_string());
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "skyline-launcher.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    thread::sleep(std::time::Duration::from_millis(350));
+
     let exe_path = extract_payload(&opts.target_dir, &mut on_progress)?;
     on_progress(92, "Создание ярлыков и регистрация в Windows...".to_string());
     if opts.create_desktop_shortcut || opts.create_start_menu {

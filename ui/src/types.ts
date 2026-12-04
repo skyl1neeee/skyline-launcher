@@ -137,6 +137,19 @@ export interface HorizonModsState {
   remote_mods: HorizonRemoteMod[];
 }
 
+export interface CoopTicket {
+  v: number;
+  host_nick: string;
+  room_name: string;
+  endpoint_id: string;
+  addrs: string[];
+  relay_url: string | null;
+  mc_port: number;
+  mc_version?: string | null;
+  engine?: string | null;
+  loader?: string | null;
+}
+
 export interface CoopHostStatus {
   active: boolean;
   local_port: number;
@@ -146,6 +159,9 @@ export interface CoopHostStatus {
   active_peers: number;
   total_connections: number;
   status_text: string;
+  mc_version?: string | null;
+  engine?: string | null;
+  loader?: string | null;
 }
 
 export interface CoopJoinStatus {
@@ -155,11 +171,35 @@ export interface CoopJoinStatus {
   local_connect_addr: string | null;
   active_streams: number;
   status_text: string;
+  mc_version?: string | null;
+  engine?: string | null;
+  loader?: string | null;
 }
 
 export interface CoopStateDto {
   host: CoopHostStatus;
   join: CoopJoinStatus;
+}
+
+export interface LocalServerStatus {
+  active: boolean;
+  starting: boolean;
+  engine: string;
+  mc_version: string;
+  loader: string;
+  port: number;
+  room_name: string;
+  world_name: string;
+  online_mode: boolean;
+  local_connect_addr: string | null;
+  server_dir: string | null;
+  logs: string[];
+  error: string | null;
+}
+
+export interface ServerAndCoopDto {
+  server: LocalServerStatus;
+  coop: CoopStateDto;
 }
 
 export interface LauncherConfig {
@@ -311,6 +351,7 @@ export interface InitialStateDto {
   horizon_local_available: boolean;
   horizon_local_mc_version: string | null;
   coop_state: CoopStateDto;
+  server_state?: LocalServerStatus;
   avatar_data_urls: Record<string, string>;
 }
 

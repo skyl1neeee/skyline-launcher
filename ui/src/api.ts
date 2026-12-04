@@ -6,6 +6,7 @@ import type {
   CoopHostStatus,
   CoopJoinStatus,
   CoopStateDto,
+  CoopTicket,
   DiscoveredBuild,
   DiscoveredMinecraftDto,
   DiscoveredVersion,
@@ -22,12 +23,14 @@ import type {
   InstalledMod,
   JavaInstallation,
   LauncherConfig,
+  LocalServerStatus,
   McVersionEntry,
   ModLoader,
   ModUpdateInfo,
   ModrinthSearchResponse,
   ModrinthVersion,
   PickedBackgroundDto,
+  ServerAndCoopDto,
   ThemeSettings,
 } from "./types";
 
@@ -201,12 +204,63 @@ export const api = {
     invoke<LauncherConfig>("toggle_friend_favorite", { userId }),
   coopGetState: () => invoke<CoopStateDto>("coop_get_state"),
   coopProbePorts: () => invoke<number[]>("coop_probe_ports"),
-  coopStartHost: (localPort: number, roomName: string, tryUpnp: boolean) =>
-    invoke<CoopHostStatus>("coop_start_host", { localPort, roomName, tryUpnp }),
+  coopDecodeTicket: (roomCode: string) =>
+    invoke<CoopTicket>("coop_decode_ticket", { roomCode }),
+  coopStartHost: (
+    localPort: number,
+    roomName: string,
+    tryUpnp: boolean,
+    mcVersion?: string | null,
+    engine?: string | null,
+    loader?: string | null
+  ) =>
+    invoke<CoopHostStatus>("coop_start_host", {
+      localPort,
+      roomName,
+      tryUpnp,
+      mcVersion: mcVersion ?? null,
+      engine: engine ?? null,
+      loader: loader ?? null,
+    }),
   coopStopHost: () => invoke<CoopStateDto>("coop_stop_host"),
   coopStartJoin: (roomCode: string, localPort?: number | null) =>
     invoke<CoopJoinStatus>("coop_start_join", { roomCode, localPort: localPort ?? null }),
   coopStopJoin: () => invoke<CoopStateDto>("coop_stop_join"),
+
+  serverGetState: () => invoke<LocalServerStatus>("server_get_state"),
+  serverStartAndHost: (params: {
+    engine: GameEngine;
+    mcVersion: string;
+    loader: ModLoader;
+    loaderVersion?: string | null;
+    horizonChannel?: string | null;
+    roomName: string;
+    worldName: string;
+    port: number;
+    memoryMb: number;
+    onlineMode: boolean;
+    tryUpnp: boolean;
+    sourceInstanceId?: string | null;
+    copyMods: boolean;
+  }) =>
+    invoke<ServerAndCoopDto>("server_start_and_host", {
+      engine: params.engine,
+      mcVersion: params.mcVersion,
+      loader: params.loader,
+      loaderVersion: params.loaderVersion ?? null,
+      horizonChannel: params.horizonChannel ?? null,
+      roomName: params.roomName,
+      worldName: params.worldName,
+      port: params.port,
+      memoryMb: params.memoryMb,
+      onlineMode: params.onlineMode,
+      tryUpnp: params.tryUpnp,
+      sourceInstanceId: params.sourceInstanceId ?? null,
+      copyMods: params.copyMods,
+    }),
+  serverStop: () => invoke<ServerAndCoopDto>("server_stop"),
+  serverSendCommand: (command: string) =>
+    invoke<LocalServerStatus>("server_send_command", { command }),
 };
 
 export function formatDownloads(n: number): string {

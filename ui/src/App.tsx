@@ -17,6 +17,7 @@ import type {
   JavaInstallation,
   LaunchEventDto,
   LauncherConfig,
+  LocalServerStatus,
   McVersionEntry,
   ModLoader,
   ModrinthVersion,
@@ -162,6 +163,21 @@ export function App() {
       status_text: "Нет подключения",
     },
   });
+  const [serverState, setServerState] = useState<LocalServerStatus>({
+    active: false,
+    starting: false,
+    engine: "Java",
+    mc_version: "1.21.4",
+    loader: "Vanilla",
+    port: 25565,
+    room_name: "",
+    world_name: "SkylineWorld",
+    online_mode: false,
+    local_connect_addr: null,
+    server_dir: null,
+    logs: [],
+    error: null,
+  });
   const [avatarDataUrls, setAvatarDataUrls] = useState<Record<string, string>>({});
   const [discoveredMc, setDiscoveredMc] = useState<DiscoveredMinecraftDto | null>(null);
   const [scanningPc, setScanningPc] = useState(false);
@@ -250,6 +266,7 @@ export function App() {
         setVanillaModsDir(state.vanilla_mods_dir);
         setIsLaunching(state.is_launching);
         if (state.coop_state) setCoopState(state.coop_state);
+        if (state.server_state) setServerState(state.server_state);
         if (state.avatar_data_urls) setAvatarDataUrls(state.avatar_data_urls);
         if (state.config.instances.length === 0) {
           setScanningPc(true);
@@ -813,9 +830,13 @@ export function App() {
                       cloudFriends={cloudFriends}
                       favoriteFriendIds={config.favorite_friend_ids || []}
                       coopState={coopState}
+                      serverState={serverState}
+                      instances={config.instances}
+                      mcVersions={mcVersions}
                       activeInstance={activeInstance}
                       isLaunching={isLaunching}
                       onCoopChange={setCoopState}
+                      onServerChange={setServerState}
                       onRefreshFriends={refreshCloudFriends}
                       onLookupPlayer={async (username) => {
                         return await api.cloudFriendsLookup(username);
@@ -840,8 +861,29 @@ export function App() {
                       onToggleFavorite={async (userId) => {
                         setConfig(await api.toggleFriendFavorite(userId));
                       }}
-                      onLaunchToServer={async (addr) => {
-                        await handleLaunch(undefined, addr);
+                      onLaunchToServer={async (addr, instanceId) => {
+                        await handleLaunch(instanceId, addr);
+                      }}
+                      onQuickCreateInstance={async (mcVersion, engine, loader) => {
+                        const name =
+                          engine === "RustHorizon"
+                            ? `Horizon Rust ${mcVersion}`
+                            : `Minecraft ${mcVersion} (${loader})`;
+                        const nextCfg = await api.createInstance({
+                          name,
+                          mcVersion,
+                          loader,
+                          loaderVersion: null,
+                          memoryMb: config.default_memory_mb || 4096,
+                          engine,
+                          horizonChannel: engine === "RustHorizon" ? "nightly" : null,
+                        });
+                        setConfig(nextCfg);
+                        const created =
+                          nextCfg.instances.find((i) => i.id === nextCfg.selected_instance_id) ||
+                          nextCfg.instances[nextCfg.instances.length - 1];
+                        showToast(`Создан профиль «${created?.name || name}»!`);
+                        return created?.id || null;
                       }}
                       onGoAccounts={() => setActiveTab("accounts")}
                       onNotify={(m, isErr) => showToast(m, Boolean(isErr))}

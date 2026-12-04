@@ -326,6 +326,90 @@ fn send_progress(tx: &Sender<LaunchProgress>, msg: LaunchProgress) {
     let _ = tx.send(msg);
 }
 
+pub async fn ensure_vanilla_server_jar_and_java(
+    client: &Client,
+    data_dir: &Path,
+    mc_version: &str,
+    tx: Option<&Sender<LaunchProgress>>,
+) -> Result<(PathBuf, PathBuf, u32), String> {
+    let json_path = ensure_vanilla_json(client, data_dir, mc_version).await?;
+    let txt = tokio::fs::read_to_string(&json_path)
+        .await
+        .map_err(|e| format!("Ошибка чтения {mc_version}.json: {e}"))?;
+    let vjson: VersionJson = serde_json::from_str(&txt)
+        .map_err(|e| format!("Ошибка парсинга {mc_version}.json: {e}"))?;
+
+    let ver_dir = data_dir.join("versions").join(mc_version);
+    tokio::fs::create_dir_all(&ver_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать папку версии: {e}"))?;
+    let server_jar = ver_dir.join(format!("{mc_version}-server.jar"));
+    if let Some(dl) = vjson.downloads.as_ref().and_then(|d| d.server.as_ref()) {
+        ensure_file_downloaded(client, &dl.url, &server_jar, dl.sha1.as_deref(), dl.size).await?;
+    } else {
+        return Err(format!("Серверный JAR недоступен для Minecraft {mc_version}."));
+    }
+
+    let required_java = vjson
+        .java_version
+        .as_ref()
+        .map(|j| j.major_version)
+        .unwrap_or(8);
+    let java_exe = resolve_or_download_java_for_major(client, data_dir, None, required_java, tx).await?;
+    Ok((server_jar, java_exe, required_java))
+}
+
+pub async fn resolve_or_download_java_for_major(
+    client: &Client,
+    data_dir: &Path,
+    manual_path: Option<&str>,
+    required_major: u32,
+    tx: Option<&Sender<LaunchProgress>>,
+) -> Result<PathBuf, String> {
+    if let Some(manual) = manual_path {
+        let p = PathBuf::from(manual);
+        if p.exists() {
+            if let Some(info) = inspect_java(&p) {
+                if info.major_version < required_major {
+                    return Err(format!(
+                        "Выбранная Java {} (версия {}) устарела: требуется Java {required_major}+.",
+                        p.display(),
+                        info.major_version
+                    ));
+                }
+            }
+            return Ok(p);
+        }
+    }
+
+    let installs = discover_java_installations(data_dir);
+    if let Some(best) = select_best_java(&installs, required_major) {
+        // Legacy Minecraft (<= 1.16.5, Java 8) often fails on Java 21+; install Java 8 automatically if missing.
+        let need_legacy_exact = required_major <= 8 && best.major_version > 11;
+        if !need_legacy_exact {
+            return Ok(best.path);
+        }
+    }
+
+    if let Some(t) = tx {
+        let _ = t.send(LaunchProgress::Stage(format!(
+            "Установка Java {required_major} (Adoptium JRE)..."
+        )));
+    }
+    match crate::java::download_adoptium_jre(client, data_dir, required_major).await {
+        Ok(dl) => Ok(dl.path),
+        Err(err) => {
+            if let Some(fallback) = select_best_java(&installs, required_major) {
+                Ok(fallback.path)
+            } else {
+                Err(format!(
+                    "Не удалось найти или скачать Java {required_major}: {err}"
+                ))
+            }
+        }
+    }
+}
+
 pub async fn ensure_vanilla_client_and_server_jars(
     client: &Client,
     data_dir: &Path,
@@ -492,8 +576,15 @@ pub async fn build_java_launch_plan(
         .find_map(|v| v.java_version.as_ref().map(|j| j.major_version))
         .unwrap_or(8);
 
-    // 5. Select Java
-    let java_exe = resolve_java_for_instance(&data_dir, &instance, required_java)?;
+    // 5. Select Java (auto-downloads Adoptium JRE if missing)
+    let java_exe = resolve_or_download_java_for_major(
+        &client,
+        &data_dir,
+        instance.java_path.as_deref(),
+        required_java,
+        Some(&tx),
+    )
+    .await?;
     send_progress(
         &tx,
         LaunchProgress::Log(format!(
@@ -711,10 +802,21 @@ pub async fn build_java_launch_plan(
     }
 
     // Optional Co-op / Server quick join argument
+    let supports_quick_play = chain.iter().any(|v| {
+        v.arguments.as_ref().is_some_and(|a| {
+            a.game
+                .iter()
+                .any(|item| item.to_string().contains("quickPlayMultiplayer"))
+        })
+    });
     if let Some(ref addr) = instance.auto_server {
         let srv = addr.trim();
         if !srv.is_empty() {
-            if collected_modern_game {
+            let opt_path = inst_dir.join("options.txt");
+            if !opt_path.exists() {
+                let _ = std::fs::write(&opt_path, "onboardAccessibility:false\ntutorialStep:none\n");
+            }
+            if collected_modern_game && supports_quick_play {
                 game_args.push("--quickPlayMultiplayer".to_string());
                 game_args.push(srv.to_string());
             } else if let Some((h, p)) = srv.rsplit_once(':') {
@@ -756,10 +858,11 @@ pub async fn prepare_and_launch(
     send_progress(
         &tx,
         LaunchProgress::Log(format!(
-            "Запуск: {} [{} / {}], игрок: {} ({})",
+            "Запуск: {} [{} / {}], Java {}, игрок: {} ({})",
             instance.name,
             instance.mc_version,
             instance.loader.short_name(),
+            plan.required_java,
             account.username,
             account.kind.display_name()
         )),
@@ -779,6 +882,7 @@ pub async fn prepare_and_launch(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить процесс Java: {e}"))?;
+    send_progress(&tx, LaunchProgress::Started);
     let recent_lines = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let out_h = child.stdout.take().map(|stdout| {
@@ -1169,6 +1273,7 @@ fn load_version_chain(data_dir: &Path, start_id: &str) -> Result<Vec<VersionJson
     Ok(chain)
 }
 
+#[allow(dead_code)]
 fn resolve_java_for_instance(
     data_dir: &Path,
     instance: &Instance,

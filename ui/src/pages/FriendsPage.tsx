@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Users,
   Wifi,
@@ -17,13 +17,22 @@ import {
   X,
   Cloud,
   AlertCircle,
+  Server,
+  Terminal,
+  Send,
+  Plus,
 } from "lucide-react";
 import { api } from "../api";
 import type {
   CloudFriendsStateDto,
   CloudLookupProfile,
   CoopStateDto,
+  CoopTicket,
+  GameEngine,
   Instance,
+  LocalServerStatus,
+  McVersionEntry,
+  ModLoader,
 } from "../types";
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
@@ -33,9 +42,13 @@ interface FriendsPageProps {
   cloudFriends: CloudFriendsStateDto;
   favoriteFriendIds: string[];
   coopState: CoopStateDto;
+  serverState: LocalServerStatus;
+  instances: Instance[];
+  mcVersions: McVersionEntry[];
   activeInstance: Instance | null;
   isLaunching: boolean;
   onCoopChange: (state: CoopStateDto) => void;
+  onServerChange: (state: LocalServerStatus) => void;
   onRefreshFriends: () => Promise<void>;
   onLookupPlayer: (username: string) => Promise<CloudLookupProfile | null>;
   onSendFriendRequest: (
@@ -46,18 +59,40 @@ interface FriendsPageProps {
   onRespondFriendRequest: (friendshipId: string, accept: boolean) => Promise<void>;
   onRemoveFriend: (friendshipId: string) => Promise<void>;
   onToggleFavorite: (userId: string) => Promise<void>;
-  onLaunchToServer: (addr: string) => Promise<void>;
+  onLaunchToServer: (addr: string, instanceId?: string) => Promise<void>;
+  onQuickCreateInstance: (
+    mcVersion: string,
+    engine: GameEngine,
+    loader: ModLoader
+  ) => Promise<string | null>;
   onGoAccounts: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
+}
+
+const POPULAR_VERSIONS = ["1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.4", "1.16.5", "1.12.2", "26.3"];
+
+function matchesServerVersion(
+  inst: Instance,
+  mcVersion?: string | null,
+  engine?: string | null
+): boolean {
+  if (!mcVersion) return false;
+  if (engine === "RustHorizon" && inst.engine !== "RustHorizon") return false;
+  if (engine === "Java" && inst.engine !== "Java") return false;
+  return inst.mc_version === mcVersion;
 }
 
 export function FriendsPage({
   cloudFriends,
   favoriteFriendIds,
   coopState,
+  serverState,
+  instances,
+  mcVersions,
   activeInstance,
   isLaunching,
   onCoopChange,
+  onServerChange,
   onRefreshFriends,
   onLookupPlayer,
   onSendFriendRequest,
@@ -65,14 +100,46 @@ export function FriendsPage({
   onRemoveFriend,
   onToggleFavorite,
   onLaunchToServer,
+  onQuickCreateInstance,
   onGoAccounts,
   onNotify,
 }: FriendsPageProps) {
+  const [hostMode, setHostMode] = useState<"server" | "lan">("server");
   const [hostPort, setHostPort] = useState("25565");
   const [roomName, setRoomName] = useState("Наш мир Skyline");
+  const [worldName, setWorldName] = useState("SkylineWorld");
   const [tryUpnp, setTryUpnp] = useState(true);
+  const [onlineMode, setOnlineMode] = useState(false);
+
+  // Server version/engine selection
+  const [srvPresetId, setSrvPresetId] = useState<string>(
+    activeInstance?.id || "manual"
+  );
+  const [srvEngine, setSrvEngine] = useState<GameEngine>(
+    activeInstance?.engine || "Java"
+  );
+  const [srvMcVersion, setSrvMcVersion] = useState<string>(
+    activeInstance?.mc_version || "1.21.4"
+  );
+  const [srvLoader, setSrvLoader] = useState<ModLoader>(
+    activeInstance?.loader === "Fabric" ? "Fabric" : "Vanilla"
+  );
+  const [copyMods, setCopyMods] = useState(false);
+  const [serverCmd, setServerCmd] = useState("");
+  const [showConsole, setShowConsole] = useState(false);
+  const [hostPlayInstanceId, setHostPlayInstanceId] = useState<string>(
+    activeInstance?.id || instances[0]?.id || ""
+  );
+
+  // Join card state & version selection
   const [joinCode, setJoinCode] = useState("");
+  const [decodedTicket, setDecodedTicket] = useState<CoopTicket | null>(null);
   const [joinPort, setJoinPort] = useState("25566");
+  const [joinInstanceId, setJoinInstanceId] = useState<string>(
+    activeInstance?.id || instances[0]?.id || ""
+  );
+  const [quickCreateBusy, setQuickCreateBusy] = useState(false);
+
   const [detectedPorts, setDetectedPorts] = useState<number[]>([]);
   const [hostBusy, setHostBusy] = useState(false);
   const [joinBusy, setJoinBusy] = useState(false);
@@ -91,12 +158,99 @@ export function FriendsPage({
     profile: CloudLookupProfile | null;
   } | null>(null);
 
+  const versionChoices = useMemo(() => {
+    const releases = mcVersions
+      .filter((v) => v.type === "release")
+      .map((v) => v.id);
+    const merged = [...POPULAR_VERSIONS];
+    for (const r of releases.slice(0, 45)) {
+      if (!merged.includes(r)) merged.push(r);
+    }
+    return merged;
+  }, [mcVersions]);
+
+  const selectedServerSourceInstance = useMemo(
+    () => instances.find((i) => i.id === srvPresetId) || null,
+    [instances, srvPresetId]
+  );
+
+  const selectedHostPlayInstance = useMemo(
+    () =>
+      instances.find((i) => i.id === hostPlayInstanceId) ||
+      activeInstance ||
+      instances[0] ||
+      null,
+    [instances, hostPlayInstanceId, activeInstance]
+  );
+
+  const selectedJoinInstance = useMemo(
+    () =>
+      instances.find((i) => i.id === joinInstanceId) ||
+      activeInstance ||
+      instances[0] ||
+      null,
+    [instances, joinInstanceId, activeInstance]
+  );
+
+  // Keep server & coop status synchronized
   useEffect(() => {
-    const t = setInterval(() => {
+    const refresh = () => {
       api.coopGetState().then(onCoopChange).catch(() => {});
-    }, 3500);
+      api.serverGetState().then(onServerChange).catch(() => {});
+    };
+    refresh();
+    const interval =
+      serverState.starting || serverState.active || coopState.host.active || coopState.join.active
+        ? 1800
+        : 3500;
+    const t = setInterval(refresh, interval);
     return () => clearInterval(t);
-  }, [onCoopChange]);
+  }, [
+    onCoopChange,
+    onServerChange,
+    serverState.starting,
+    serverState.active,
+    coopState.host.active,
+    coopState.join.active,
+  ]);
+
+  // Decode room code preview whenever joinCode updates
+  useEffect(() => {
+    const trimmed = joinCode.trim();
+    if (!trimmed) {
+      setDecodedTicket(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .coopDecodeTicket(trimmed)
+      .then((t) => {
+        if (!cancelled) {
+          setDecodedTicket(t);
+          const match = instances.find((i) =>
+            matchesServerVersion(i, t.mc_version, t.engine)
+          );
+          if (match) setJoinInstanceId(match.id);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDecodedTicket(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [joinCode, instances]);
+
+  // Auto-select matching client profile when built-in server starts
+  useEffect(() => {
+    if (!serverState.active && !serverState.starting) return;
+    const match = instances.find((i) =>
+      matchesServerVersion(i, serverState.mc_version, serverState.engine)
+    );
+    if (match) {
+      setHostPlayInstanceId(match.id);
+    }
+  }, [serverState.active, serverState.starting, serverState.mc_version, serverState.engine, instances]);
 
   const copyText = (text: string, key: string) => {
     navigator.clipboard?.writeText(text);
@@ -111,19 +265,75 @@ export function FriendsPage({
       setHostPort(String(ports[0]));
       onNotify(`Найден локальный Minecraft-порт: ${ports[0]}`);
     } else {
-      onNotify("Локальный мир/сервер пока не открыт. Нажмите «Открыть для сети» в игре.");
+      onNotify(
+        "Локальный мир/сервер не найден. Нажмите «Открыть для сети» в игре или переключитесь на «Встроенный сервер»."
+      );
     }
   };
 
-  const handleStartHost = async () => {
+  const handleStartServerAndHost = async () => {
+    const p = Number(hostPort) || 25565;
+    const src = selectedServerSourceInstance;
+    const engine: GameEngine = src ? src.engine : srvEngine;
+    const mcVersion = src ? src.mc_version : engine === "RustHorizon" ? "26.3" : srvMcVersion;
+    const loader: ModLoader = src
+      ? src.loader
+      : engine === "RustHorizon"
+        ? "Vanilla"
+        : srvLoader;
+    setHostBusy(true);
+    try {
+      const res = await api.serverStartAndHost({
+        engine,
+        mcVersion,
+        loader,
+        loaderVersion: src?.loader_version ?? null,
+        horizonChannel: src?.horizon_channel ?? (engine === "RustHorizon" ? "nightly" : null),
+        roomName,
+        worldName,
+        port: p,
+        memoryMb: 2048,
+        onlineMode,
+        tryUpnp,
+        sourceInstanceId: src?.id ?? null,
+        copyMods: Boolean(src && copyMods && loader === "Fabric" && engine === "Java"),
+      });
+      onServerChange(res.server);
+      onCoopChange(res.coop);
+      setShowConsole(true);
+      onNotify(
+        `Сервер ${mcVersion} запущен! С этого ПК: ${res.server.local_connect_addr} · Для друзей: код SKY1-...`
+      );
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setHostBusy(false);
+    }
+  };
+
+  const handleStopServerAndHost = async () => {
+    const res = await api.serverStop();
+    onServerChange(res.server);
+    onCoopChange(res.coop);
+    onNotify("Сервер и P2P-комната остановлены.");
+  };
+
+  const handleStartLanHost = async () => {
     const p = Number(hostPort) || 25565;
     setHostBusy(true);
     try {
-      const host = await api.coopStartHost(p, roomName, tryUpnp);
+      const host = await api.coopStartHost(
+        p,
+        roomName,
+        tryUpnp,
+        activeInstance?.mc_version ?? null,
+        activeInstance?.engine ?? null,
+        activeInstance?.loader ?? null
+      );
       onCoopChange({ ...coopState, host });
-      onNotify("P2P-комната Skyline создана! Скопируйте код комнаты и отправьте другу.");
+      onNotify("P2P-комната LAN создана! Скопируйте код и отправьте другу.");
     } catch (e) {
-      onNotify(String(e));
+      onNotify(String(e), true);
     } finally {
       setHostBusy(false);
     }
@@ -137,16 +347,22 @@ export function FriendsPage({
   const handleJoin = async (codeOverride?: string) => {
     const code = (codeOverride ?? joinCode).trim();
     if (!code) {
-      onNotify("Вставьте код комнаты друга SKY1-...");
+      onNotify("Вставьте код комнаты друга SKY1-...", true);
       return;
     }
     setJoinBusy(true);
     try {
       const join = await api.coopStartJoin(code, Number(joinPort) || 25566);
       onCoopChange({ ...coopState, join });
+      if (join.mc_version) {
+        const match = instances.find((i) =>
+          matchesServerVersion(i, join.mc_version, join.engine)
+        );
+        if (match) setJoinInstanceId(match.id);
+      }
       onNotify(`Туннель подключён! Заходите на ${join.local_connect_addr}`);
     } catch (e) {
-      onNotify(String(e));
+      onNotify(String(e), true);
     } finally {
       setJoinBusy(false);
     }
@@ -157,6 +373,47 @@ export function FriendsPage({
     onCoopChange(st);
   };
 
+  const handleQuickCreateAndJoin = async (
+    targetAddr: string,
+    mcVersion: string,
+    engineRaw?: string | null,
+    loaderRaw?: string | null,
+    isHostSide?: boolean
+  ) => {
+    setQuickCreateBusy(true);
+    try {
+      const engine: GameEngine = engineRaw === "RustHorizon" ? "RustHorizon" : "Java";
+      const loader: ModLoader =
+        engine === "RustHorizon"
+          ? "Vanilla"
+          : loaderRaw === "Fabric"
+            ? "Fabric"
+            : "Vanilla";
+      const newId = await onQuickCreateInstance(mcVersion, engine, loader);
+      if (newId) {
+        if (isHostSide) setHostPlayInstanceId(newId);
+        else setJoinInstanceId(newId);
+        await onLaunchToServer(targetAddr, newId);
+      }
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setQuickCreateBusy(false);
+    }
+  };
+
+  const joinTargetMcVer = coopState.join.mc_version || decodedTicket?.mc_version || null;
+  const joinTargetEngine = coopState.join.engine || decodedTicket?.engine || null;
+  const joinTargetLoader = coopState.join.loader || decodedTicket?.loader || null;
+  const hasMatchingJoinProfile = joinTargetMcVer
+    ? instances.some((i) => matchesServerVersion(i, joinTargetMcVer, joinTargetEngine))
+    : true;
+  const hasMatchingHostProfile = serverState.mc_version
+    ? instances.some((i) =>
+        matchesServerVersion(i, serverState.mc_version, serverState.engine)
+      )
+    : true;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div>
@@ -164,28 +421,28 @@ export function FriendsPage({
           className="font-mono"
           style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
         >
-          IROH P2P QUIC + UPNP · БЕЗ RADMIN VPN И HAMACHI
+          ВСТРОЕННЫЙ СЕРВЕР + IROH P2P QUIC + UPNP · БЕЗ RADMIN VPN И HAMACHI
         </div>
         <h1
           className="font-display"
           style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
         >
-          Друзья и совместная игра
+          Сервер, друзья и совместная игра
         </h1>
       </div>
 
-      {/* Host & Join P2P Tunnels */}
+      {/* Host Server & Join P2P Tunnels */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-        {/* HOST ROOM */}
+        {/* HOST SERVER / ROOM */}
         <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <Radio size={18} color="var(--accent)" />
+              <Server size={18} color="var(--accent)" />
               <h2 className="font-display" style={{ margin: 0, fontSize: 16 }}>
-                Создать комнату (Хост)
+                Открыть сервер (Хост)
               </h2>
             </div>
-            {coopState.host.active && (
+            {(serverState.active || coopState.host.active) && (
               <span
                 className="font-mono"
                 style={{
@@ -201,124 +458,537 @@ export function FriendsPage({
             )}
           </div>
 
-          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 8 }}>
-            Откройте мир для сети (LAN) в Minecraft или локальный сервер и запустите P2P-туннель.
-            Друзья подключатся напрямую по коду комнаты без Radmin VPN и Hamachi.
-          </p>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 130px", gap: 8 }}>
-              <input
-                className="studio-input"
-                value={roomName}
-                onChange={(e) => setRoomName(e.target.value)}
-                placeholder="Название комнаты"
-              />
-              <div style={{ display: "flex", gap: 4 }}>
-                <input
-                  className="studio-input font-mono"
-                  value={hostPort}
-                  onChange={(e) => setHostPort(e.target.value)}
-                  placeholder="25565"
-                />
-                <button
-                  className="studio-btn"
-                  style={{ padding: "8px 10px" }}
-                  title="Найти порт Minecraft"
-                  onClick={scanPorts}
-                >
-                  <Search size={14} />
-                </button>
-              </div>
-            </div>
-
-            {detectedPorts.length > 0 && (
-              <div className="font-mono" style={{ fontSize: 11, color: "var(--accent)" }}>
-                Активные локальные порты: {detectedPorts.join(", ")}
-              </div>
-            )}
-
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontSize: 12.5,
-                color: "var(--text-secondary)",
-                cursor: "pointer",
-              }}
+          {/* Mode tabs: Built-in Server vs Existing LAN World */}
+          <div style={{ display: "flex", gap: 6, marginTop: 12 }}>
+            <button
+              type="button"
+              className={`studio-btn ${hostMode === "server" ? "studio-btn-jade" : ""}`}
+              style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+              disabled={serverState.active || serverState.starting}
+              onClick={() => setHostMode("server")}
             >
-              <input
-                type="checkbox"
-                checked={tryUpnp}
-                onChange={(e) => setTryUpnp(e.target.checked)}
-              />
-              Также пробросить порт по UPnP (для ванильного входа без лаунчера)
-            </label>
-
-            {!coopState.host.active ? (
-              <MagneticButton
-                className="studio-btn studio-btn-jade"
-                disabled={hostBusy}
-                onClick={handleStartHost}
-              >
-                <Wifi size={15} />
-                {hostBusy ? "Поднимаем P2P-узел..." : "Открыть комнату без VPN"}
-              </MagneticButton>
-            ) : (
-              <button className="studio-btn studio-btn-danger" onClick={handleStopHost}>
-                <Square size={14} />
-                Закрыть комнату
-              </button>
-            )}
+              <Server size={13} />
+              Встроенный сервер
+            </button>
+            <button
+              type="button"
+              className={`studio-btn ${hostMode === "lan" ? "studio-btn-jade" : ""}`}
+              style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+              disabled={serverState.active || serverState.starting}
+              onClick={() => setHostMode("lan")}
+            >
+              <Radio size={13} />
+              Мир LAN (порт игры)
+            </button>
           </div>
 
-          {coopState.host.active && coopState.host.room_code && (
-            <div
-              style={{
-                marginTop: 14,
-                padding: 12,
-                borderRadius: 14,
-                background: "rgba(5, 8, 14, 0.72)",
-                border: "1px solid rgba(var(--accent-rgb), 0.35)",
-              }}
-            >
-              <div className="font-mono" style={{ fontSize: 10.5, color: "var(--accent)" }}>
-                КОД КОМНАТЫ ДЛЯ ДРУГА (SKYLINE P2P)
-              </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 6, alignItems: "center" }}>
+          {hostMode === "server" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
+              {!serverState.active && !serverState.starting ? (
+                <>
+                  <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: 0 }}>
+                    Запускает полноценный сервер прямо из лаунчера и открывает его онлайн по P2P.
+                    Вы заходите с этого ПК на{" "}
+                    <span className="font-mono">127.0.0.1:{hostPort || 25565}</span>, а друзья — по коду{" "}
+                    <span className="font-mono">SKY1-...</span>.
+                  </p>
+
+                  {/* Preset or manual version */}
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                      Сборка / профиль для сервера
+                    </div>
+                    <select
+                      className="studio-input"
+                      value={srvPresetId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSrvPresetId(val);
+                        const inst = instances.find((i) => i.id === val);
+                        if (inst) {
+                          setSrvEngine(inst.engine);
+                          setSrvMcVersion(inst.mc_version);
+                          setSrvLoader(inst.loader === "Fabric" ? "Fabric" : "Vanilla");
+                        }
+                      }}
+                    >
+                      <option value="manual">Выбрать версию Minecraft вручную...</option>
+                      {instances.map((inst) => (
+                        <option key={inst.id} value={inst.id}>
+                          {inst.name} · {inst.mc_version} (
+                          {inst.engine === "RustHorizon" ? "Horizon Rust" : inst.loader})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {srvPresetId === "manual" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className={`studio-btn ${srvEngine === "Java" && srvLoader === "Vanilla" ? "studio-btn-cobalt" : ""}`}
+                          style={{ flex: 1, padding: "6px 8px", fontSize: 11.5 }}
+                          onClick={() => {
+                            setSrvEngine("Java");
+                            setSrvLoader("Vanilla");
+                          }}
+                        >
+                          Java Vanilla
+                        </button>
+                        <button
+                          type="button"
+                          className={`studio-btn ${srvEngine === "Java" && srvLoader === "Fabric" ? "studio-btn-cobalt" : ""}`}
+                          style={{ flex: 1, padding: "6px 8px", fontSize: 11.5 }}
+                          onClick={() => {
+                            setSrvEngine("Java");
+                            setSrvLoader("Fabric");
+                          }}
+                        >
+                          Java Fabric
+                        </button>
+                        <button
+                          type="button"
+                          className={`studio-btn ${srvEngine === "RustHorizon" ? "studio-btn-cobalt" : ""}`}
+                          style={{ flex: 1, padding: "6px 8px", fontSize: 11.5 }}
+                          onClick={() => {
+                            setSrvEngine("RustHorizon");
+                            setSrvMcVersion("26.3");
+                            setSrvLoader("Vanilla");
+                          }}
+                        >
+                          Horizon Rust 26.3
+                        </button>
+                      </div>
+
+                      {srvEngine === "Java" && (
+                        <div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                            Версия сервера Minecraft
+                          </div>
+                          <select
+                            className="studio-input font-mono"
+                            value={srvMcVersion}
+                            onChange={(e) => setSrvMcVersion(e.target.value)}
+                          >
+                            {versionChoices.map((v) => (
+                              <option key={v} value={v}>
+                                Minecraft {v}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 120px 85px", gap: 8 }}>
+                    <input
+                      className="studio-input"
+                      value={roomName}
+                      onChange={(e) => setRoomName(e.target.value)}
+                      placeholder="Название сервера"
+                    />
+                    <input
+                      className="studio-input"
+                      value={worldName}
+                      onChange={(e) => setWorldName(e.target.value)}
+                      placeholder="Папка мира"
+                      title="Название папки мира"
+                    />
+                    <input
+                      className="studio-input font-mono"
+                      value={hostPort}
+                      onChange={(e) => setHostPort(e.target.value)}
+                      placeholder="25565"
+                      title="Порт сервера"
+                    />
+                  </div>
+
+                  {selectedServerSourceInstance?.engine === "Java" &&
+                    selectedServerSourceInstance.loader === "Fabric" && (
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 12,
+                          color: "var(--text-secondary)",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={copyMods}
+                          onChange={(e) => setCopyMods(e.target.checked)}
+                        />
+                        Взять серверные моды из сборки «{selectedServerSourceInstance.name}»
+                      </label>
+                    )}
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={tryUpnp}
+                      onChange={(e) => setTryUpnp(e.target.checked)}
+                    />
+                    Также пробросить порт по UPnP (для входа без лаунчера)
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={onlineMode}
+                      onChange={(e) => setOnlineMode(e.target.checked)}
+                    />
+                    Только лицензия Mojang (выкл. = заходят Skyline Cloud и оффлайн-игроки)
+                  </label>
+
+                  <MagneticButton
+                    className="studio-btn studio-btn-jade"
+                    disabled={hostBusy}
+                    onClick={handleStartServerAndHost}
+                  >
+                    <Wifi size={15} />
+                    {hostBusy
+                      ? "Запускаем сервер и P2P-туннель..."
+                      : `Запустить сервер (${srvPresetId === "manual" ? (srvEngine === "RustHorizon" ? "Horizon 26.3" : `${srvMcVersion} ${srvLoader}`) : selectedServerSourceInstance?.mc_version})`}
+                  </MagneticButton>
+                </>
+              ) : (
+                <>
+                  {/* Running Server Status + Self-Join Picker + Console */}
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 14,
+                      background: "rgba(5, 8, 14, 0.72)",
+                      border: "1px solid rgba(var(--accent-rgb), 0.35)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: "#F8FAFC" }}>
+                        {serverState.engine === "RustHorizon" ? "Horizon Rust" : "Java"}{" "}
+                        {serverState.mc_version} ({serverState.loader})
+                      </div>
+                      <button
+                        type="button"
+                        className="studio-btn"
+                        style={{ padding: "4px 8px", fontSize: 11 }}
+                        onClick={() => setShowConsole((v) => !v)}
+                      >
+                        <Terminal size={12} />
+                        {showConsole ? "Скрыть логи" : "Логи"}
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div className="font-mono selectable" style={{ fontSize: 13.5, fontWeight: 700, color: "#86EFAC" }}>
+                        {serverState.local_connect_addr || `127.0.0.1:${serverState.port}`}
+                      </div>
+                      <button
+                        type="button"
+                        className="studio-btn"
+                        style={{ padding: "5px 10px", fontSize: 11.5 }}
+                        onClick={() =>
+                          copyText(
+                            serverState.local_connect_addr || `127.0.0.1:${serverState.port}`,
+                            "host_local"
+                          )
+                        }
+                      >
+                        {copiedKey === "host_local" ? <Check size={12} /> : <Copy size={12} />}
+                        {copiedKey === "host_local" ? "Скопировано!" : "IP для себя"}
+                      </button>
+                    </div>
+
+                    {/* Pick which version/profile to enter YOUR server from THIS PC */}
+                    <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 8 }}>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                        Зайти на этот сервер со своего ПК (выберите сборку/версию):
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <select
+                          className="studio-input"
+                          style={{ flex: 1, fontSize: 12 }}
+                          value={selectedHostPlayInstance?.id || ""}
+                          onChange={(e) => setHostPlayInstanceId(e.target.value)}
+                        >
+                          {instances.map((inst) => {
+                            const ok = matchesServerVersion(
+                              inst,
+                              serverState.mc_version,
+                              serverState.engine
+                            );
+                            return (
+                              <option key={inst.id} value={inst.id}>
+                                {ok ? "✓ " : ""}
+                                {inst.name} ({inst.mc_version} ·{" "}
+                                {inst.engine === "RustHorizon" ? "Rust" : inst.loader})
+                              </option>
+                            );
+                          })}
+                        </select>
+                        <MagneticButton
+                          className="studio-btn studio-btn-jade"
+                          style={{ padding: "8px 12px", flexShrink: 0 }}
+                          disabled={!selectedHostPlayInstance || isLaunching || serverState.starting}
+                          onClick={() =>
+                            onLaunchToServer(
+                              serverState.local_connect_addr || `127.0.0.1:${serverState.port}`,
+                              selectedHostPlayInstance?.id
+                            )
+                          }
+                        >
+                          <Play size={13} fill="currentColor" />
+                          Зайти
+                        </MagneticButton>
+                      </div>
+                      {!hasMatchingHostProfile && serverState.mc_version && (
+                        <button
+                          type="button"
+                          className="studio-btn"
+                          style={{ marginTop: 6, width: "100%", fontSize: 11.5, padding: "6px 10px" }}
+                          disabled={quickCreateBusy || isLaunching}
+                          onClick={() =>
+                            handleQuickCreateAndJoin(
+                              serverState.local_connect_addr || `127.0.0.1:${serverState.port}`,
+                              serverState.mc_version,
+                              serverState.engine,
+                              serverState.loader,
+                              true
+                            )
+                          }
+                        >
+                          <Plus size={13} />
+                          {quickCreateBusy
+                            ? "Создаём профиль..."
+                            : `Создать профиль ${serverState.mc_version} и сразу зайти`}
+                        </button>
+                      )}
+                    </div>
+
+                    {coopState.host.active && coopState.host.room_code && (
+                      <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 8 }}>
+                        <div className="font-mono" style={{ fontSize: 10.5, color: "var(--accent)" }}>
+                          КОД КОМНАТЫ ДЛЯ ДРУЗЕЙ ОНЛАЙН (SKYLINE P2P)
+                        </div>
+                        <div style={{ display: "flex", gap: 8, marginTop: 4, alignItems: "center" }}>
+                          <input
+                            readOnly
+                            className="studio-input font-mono selectable"
+                            style={{ fontSize: 11 }}
+                            value={coopState.host.room_code}
+                          />
+                          <button
+                            className="studio-btn studio-btn-jade"
+                            style={{ padding: "9px 12px", flexShrink: 0 }}
+                            onClick={() => copyText(coopState.host.room_code ?? "", "room")}
+                          >
+                            {copiedKey === "room" ? <Check size={14} /> : <Copy size={14} />}
+                          </button>
+                        </div>
+                        {coopState.host.upnp_addr && (
+                          <div className="font-mono selectable" style={{ fontSize: 11, color: "#7DD3FC", marginTop: 6 }}>
+                            Прямой UPnP адрес: {coopState.host.upnp_addr}
+                          </div>
+                        )}
+                        {coopState.host.upnp_note && (
+                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
+                            {coopState.host.upnp_note}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {showConsole && (
+                      <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 8 }}>
+                        <div
+                          className="font-mono"
+                          style={{
+                            maxHeight: 115,
+                            overflowY: "auto",
+                            background: "rgba(0,0,0,0.45)",
+                            padding: 8,
+                            borderRadius: 8,
+                            fontSize: 10.5,
+                            color: "#CBD5E1",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                          }}
+                        >
+                          {(serverState.logs || []).slice(-24).map((l, i) => (
+                            <div key={i} style={{ wordBreak: "break-word" }}>
+                              {l}
+                            </div>
+                          ))}
+                        </div>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!serverCmd.trim()) return;
+                            try {
+                              const next = await api.serverSendCommand(serverCmd);
+                              onServerChange(next);
+                              setServerCmd("");
+                            } catch (err) {
+                              onNotify(String(err), true);
+                            }
+                          }}
+                          style={{ display: "flex", gap: 6, marginTop: 6 }}
+                        >
+                          <input
+                            className="studio-input font-mono"
+                            style={{ fontSize: 11.5 }}
+                            value={serverCmd}
+                            onChange={(e) => setServerCmd(e.target.value)}
+                            placeholder="Команда консоли (напр. op Ник)"
+                          />
+                          <button type="submit" className="studio-btn" style={{ padding: "6px 10px" }}>
+                            <Send size={13} />
+                          </button>
+                        </form>
+                      </div>
+                    )}
+                  </div>
+
+                  <button className="studio-btn studio-btn-danger" onClick={handleStopServerAndHost}>
+                    <Square size={14} />
+                    Остановить сервер и закрыть комнату
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            /* Existing LAN World P2P Tunnel Mode */
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
+              <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: 0 }}>
+                Сначала нажмите «Открыть для сети» внутри одиночного мира Minecraft, затем нажмите поиск
+                порта и откройте P2P-туннель.
+              </p>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 130px", gap: 8 }}>
                 <input
-                  readOnly
-                  className="studio-input font-mono selectable"
-                  style={{ fontSize: 11 }}
-                  value={coopState.host.room_code}
+                  className="studio-input"
+                  value={roomName}
+                  onChange={(e) => setRoomName(e.target.value)}
+                  placeholder="Название комнаты"
                 />
-                <button
-                  className="studio-btn studio-btn-jade"
-                  style={{ padding: "9px 12px", flexShrink: 0 }}
-                  onClick={() => copyText(coopState.host.room_code ?? "", "room")}
-                >
-                  {copiedKey === "room" ? <Check size={14} /> : <Copy size={14} />}
-                </button>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <input
+                    className="studio-input font-mono"
+                    value={hostPort}
+                    onChange={(e) => setHostPort(e.target.value)}
+                    placeholder="25565"
+                  />
+                  <button
+                    className="studio-btn"
+                    style={{ padding: "8px 10px" }}
+                    title="Найти открытый LAN порт Minecraft"
+                    onClick={scanPorts}
+                  >
+                    <Search size={14} />
+                  </button>
+                </div>
               </div>
-              {coopState.host.upnp_addr && (
-                <div
-                  className="font-mono selectable"
-                  style={{ fontSize: 11, color: "#7DD3FC", marginTop: 8 }}
-                >
-                  Прямой UPnP адрес: {coopState.host.upnp_addr}
+
+              {detectedPorts.length > 0 && (
+                <div className="font-mono" style={{ fontSize: 11, color: "var(--accent)" }}>
+                  Активные локальные порты: {detectedPorts.join(", ")}
                 </div>
               )}
-              {coopState.host.upnp_note && (
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 4 }}>
-                  {coopState.host.upnp_note}
+
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  color: "var(--text-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={tryUpnp}
+                  onChange={(e) => setTryUpnp(e.target.checked)}
+                />
+                Также пробросить порт по UPnP (для ванильного входа без лаунчера)
+              </label>
+
+              {!coopState.host.active ? (
+                <MagneticButton
+                  className="studio-btn studio-btn-jade"
+                  disabled={hostBusy}
+                  onClick={handleStartLanHost}
+                >
+                  <Wifi size={15} />
+                  {hostBusy ? "Поднимаем P2P-узел..." : "Открыть LAN-комнату без VPN"}
+                </MagneticButton>
+              ) : (
+                <button className="studio-btn studio-btn-danger" onClick={handleStopHost}>
+                  <Square size={14} />
+                  Закрыть комнату
+                </button>
+              )}
+
+              {coopState.host.active && coopState.host.room_code && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: 12,
+                    borderRadius: 14,
+                    background: "rgba(5, 8, 14, 0.72)",
+                    border: "1px solid rgba(var(--accent-rgb), 0.35)",
+                  }}
+                >
+                  <div className="font-mono" style={{ fontSize: 10.5, color: "var(--accent)" }}>
+                    КОД КОМНАТЫ ДЛЯ ДРУГА (SKYLINE P2P)
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 6, alignItems: "center" }}>
+                    <input
+                      readOnly
+                      className="studio-input font-mono selectable"
+                      style={{ fontSize: 11 }}
+                      value={coopState.host.room_code}
+                    />
+                    <button
+                      className="studio-btn studio-btn-jade"
+                      style={{ padding: "9px 12px", flexShrink: 0 }}
+                      onClick={() => copyText(coopState.host.room_code ?? "", "room")}
+                    >
+                      {copiedKey === "room" ? <Check size={14} /> : <Copy size={14} />}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
           )}
         </SpotlightCard>
 
-        {/* JOIN FRIEND */}
+        {/* JOIN FRIEND / SERVER */}
         <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -344,8 +1014,8 @@ export function FriendsPage({
           </div>
 
           <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 8 }}>
-            Вставьте код комнаты <span className="font-mono">SKY1-...</span> от друга. Лаунчер
-            поднимет локальный адрес для входа в сетевую игру (Java или Horizon Rust).
+            Вставьте код комнаты <span className="font-mono">SKY1-...</span> от друга и выберите
+            версию игры, на которой хотите зайти.
           </p>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
@@ -357,8 +1027,35 @@ export function FriendsPage({
               onChange={(e) => setJoinCode(e.target.value)}
               placeholder="Вставьте код комнаты SKY1-..."
             />
+
+            {decodedTicket && !coopState.join.active && (
+              <div
+                style={{
+                  padding: "8px 11px",
+                  borderRadius: 11,
+                  background: "rgba(56, 189, 248, 0.08)",
+                  border: "1px solid rgba(56, 189, 248, 0.25)",
+                  fontSize: 12,
+                  color: "#E0F2FE",
+                }}
+              >
+                Комната «{decodedTicket.room_name}» · хост{" "}
+                <span className="font-mono">{decodedTicket.host_nick}</span>
+                {decodedTicket.mc_version && (
+                  <span>
+                    {" "}
+                    · версия:{" "}
+                    <strong>
+                      {decodedTicket.engine === "RustHorizon" ? "Horizon Rust" : "Java"}{" "}
+                      {decodedTicket.mc_version} ({decodedTicket.loader || "Vanilla"})
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
+
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <div style={{ width: 140 }}>
+              <div style={{ width: 120 }}>
                 <input
                   className="studio-input font-mono"
                   value={joinPort}
@@ -393,18 +1090,74 @@ export function FriendsPage({
                 borderRadius: 14,
                 background: "rgba(5, 8, 14, 0.72)",
                 border: "1px solid rgba(56, 189, 248, 0.35)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
               }}
             >
               <div style={{ fontSize: 13, fontWeight: 600, color: "#F8FAFC" }}>
                 {coopState.join.room_name} · хост {coopState.join.host_nick}
               </div>
+              {joinTargetMcVer && (
+                <div className="font-mono" style={{ fontSize: 11, color: "#93C5FD" }}>
+                  Версия комнаты: {joinTargetEngine === "RustHorizon" ? "Horizon Rust" : "Java"}{" "}
+                  {joinTargetMcVer} ({joinTargetLoader || "Vanilla"})
+                </div>
+              )}
               <div
                 className="font-mono selectable"
-                style={{ fontSize: 15, fontWeight: 700, color: "#7DD3FC", marginTop: 4 }}
+                style={{ fontSize: 15, fontWeight: 700, color: "#7DD3FC" }}
               >
                 {coopState.join.local_connect_addr}
               </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+
+              <div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                  На какой сборке / версии зайти:
+                </div>
+                <select
+                  className="studio-input"
+                  style={{ fontSize: 12 }}
+                  value={selectedJoinInstance?.id || ""}
+                  onChange={(e) => setJoinInstanceId(e.target.value)}
+                >
+                  {instances.map((inst) => {
+                    const ok = matchesServerVersion(inst, joinTargetMcVer, joinTargetEngine);
+                    return (
+                      <option key={inst.id} value={inst.id}>
+                        {ok ? "✓ " : ""}
+                        {inst.name} ({inst.mc_version} ·{" "}
+                        {inst.engine === "RustHorizon" ? "Horizon Rust" : inst.loader})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {!hasMatchingJoinProfile && joinTargetMcVer && (
+                <button
+                  type="button"
+                  className="studio-btn studio-btn-cobalt"
+                  style={{ fontSize: 12, padding: "7px 10px" }}
+                  disabled={quickCreateBusy || isLaunching}
+                  onClick={() =>
+                    handleQuickCreateAndJoin(
+                      coopState.join.local_connect_addr ?? "",
+                      joinTargetMcVer,
+                      joinTargetEngine,
+                      joinTargetLoader,
+                      false
+                    )
+                  }
+                >
+                  <Plus size={13} />
+                  {quickCreateBusy
+                    ? "Создаём профиль..."
+                    : `Создать профиль ${joinTargetMcVer} и зайти`}
+                </button>
+              )}
+
+              <div style={{ display: "flex", gap: 8 }}>
                 <button
                   className="studio-btn"
                   style={{ padding: "8px 12px" }}
@@ -416,11 +1169,16 @@ export function FriendsPage({
                 <MagneticButton
                   className="studio-btn studio-btn-jade"
                   style={{ flex: 1 }}
-                  disabled={!activeInstance || isLaunching}
-                  onClick={() => onLaunchToServer(coopState.join.local_connect_addr ?? "")}
+                  disabled={!selectedJoinInstance || isLaunching}
+                  onClick={() =>
+                    onLaunchToServer(
+                      coopState.join.local_connect_addr ?? "",
+                      selectedJoinInstance?.id
+                    )
+                  }
                 >
                   <Play size={14} fill="currentColor" />
-                  Запустить {activeInstance?.mc_version || "игру"} и зайти
+                  Запустить {selectedJoinInstance?.name || "игру"} и зайти
                 </MagneticButton>
               </div>
             </div>

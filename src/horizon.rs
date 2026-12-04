@@ -174,7 +174,7 @@ pub fn resolve_horizon_root(data_dir: &Path, channel: Option<&str>) -> Option<Pa
     })
 }
 
-fn read_mc_version_from_horizon_root(root: &Path) -> String {
+pub fn read_mc_version_from_horizon_root(root: &Path) -> String {
     if let Ok(txt) = std::fs::read_to_string(root.join("research-lock.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
             if let Some(ver) = v.pointer("/minecraft/version").and_then(|x| x.as_str()) {
@@ -472,7 +472,7 @@ fn extract_horizon_zip(bytes: &[u8], dest_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn prepare_horizon_resources_if_needed(
+pub async fn prepare_horizon_resources_if_needed(
     client: &Client,
     data_dir: &Path,
     horizon_root: &Path,
@@ -1210,6 +1210,7 @@ pub async fn launch_horizon_instance(
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
+            let _ = tx_clone.send(LaunchProgress::Started);
             let recent_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
             let out_h = child.stdout.take().map(|out| {
@@ -1331,6 +1332,7 @@ mod tests {
                 LaunchProgress::Progress { label, current, total } => {
                     println!("[horizon-progress] {label}: {current}/{total}")
                 }
+                LaunchProgress::Started => {}
             }
         }
 

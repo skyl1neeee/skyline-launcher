@@ -22,6 +22,12 @@ pub struct CoopTicket {
     pub addrs: Vec<String>,
     pub relay_url: Option<String>,
     pub mc_port: u16,
+    #[serde(default)]
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -34,6 +40,12 @@ pub struct CoopHostStatus {
     pub active_peers: usize,
     pub total_connections: usize,
     pub status_text: String,
+    #[serde(default)]
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -44,6 +56,12 @@ pub struct CoopJoinStatus {
     pub local_connect_addr: Option<String>,
     pub active_streams: usize,
     pub status_text: String,
+    #[serde(default)]
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +154,41 @@ impl CoopManager {
         host_nick: String,
         try_upnp: bool,
     ) -> Result<CoopHostStatus, String> {
+        self.start_host_with_meta(local_port, room_name, host_nick, try_upnp, None, None, None, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_host_with_meta(
+        &self,
+        local_port: u16,
+        room_name: String,
+        host_nick: String,
+        try_upnp: bool,
+        mc_version: Option<String>,
+        engine: Option<String>,
+        loader: Option<String>,
+        require_listening: bool,
+    ) -> Result<CoopHostStatus, String> {
+        if require_listening && !probe_tcp_port_open(local_port).await {
+            let detected = probe_local_minecraft_ports().await;
+            let hint = if detected.is_empty() {
+                "Откройте мир для сети в игре, нажмите кнопку поиска порта или запустите встроенный сервер ниже.".to_string()
+            } else {
+                format!(
+                    "Сейчас активен локальный порт: {}. Нажмите иконку поиска порта или введите его вручную.",
+                    detected
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return Err(format!(
+                "На порту {local_port} сейчас нет запущенного сервера или LAN-мира! {hint}"
+            ));
+        }
+
         self.stop_host();
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -143,11 +196,17 @@ impl CoopManager {
             *g = Some(stop_tx);
         }
 
+        let transport_cfg = iroh::endpoint::QuicTransportConfig::builder()
+            .keep_alive_interval(std::time::Duration::from_secs(5))
+            .default_path_keep_alive_interval(std::time::Duration::from_secs(5))
+            .build();
+
         let secret_key = SecretKey::generate();
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
             .alpns(vec![SKYLINE_COOP_ALPN.to_vec()])
             .relay_mode(RelayMode::Default)
+            .transport_config(transport_cfg)
             .bind()
             .await
             .map_err(|e| format!("Не удалось поднять P2P-узел Iroh: {e}"))?;
@@ -170,6 +229,9 @@ impl CoopManager {
             addrs,
             relay_url,
             mc_port: local_port,
+            mc_version: mc_version.clone(),
+            engine: engine.clone(),
+            loader: loader.clone(),
         };
         let encoded_ticket = encode_coop_ticket(&ticket)?;
 
@@ -188,6 +250,9 @@ impl CoopManager {
             active_peers: 0,
             total_connections: 0,
             status_text: format!("Комната открыта! Друзья могут подключаться к локальному порту {local_port}."),
+            mc_version,
+            engine,
+            loader,
         };
 
         if let Ok(mut st) = self.host_status.lock() {
@@ -284,10 +349,16 @@ impl CoopManager {
             .port();
         let local_connect_addr = format!("127.0.0.1:{actual_port}");
 
+        let transport_cfg = iroh::endpoint::QuicTransportConfig::builder()
+            .keep_alive_interval(std::time::Duration::from_secs(5))
+            .default_path_keep_alive_interval(std::time::Duration::from_secs(5))
+            .build();
+
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
             .alpns(vec![SKYLINE_COOP_ALPN.to_vec()])
             .relay_mode(RelayMode::Default)
+            .transport_config(transport_cfg)
             .bind()
             .await
             .map_err(|e| format!("Не удалось создать клиент P2P Iroh: {e}"))?;
@@ -313,6 +384,9 @@ impl CoopManager {
                 "Туннель к {} активен! Заходите в Minecraft на адрес {}",
                 ticket.host_nick, local_connect_addr
             ),
+            mc_version: ticket.mc_version.clone(),
+            engine: ticket.engine.clone(),
+            loader: ticket.loader.clone(),
         };
         if let Ok(mut st) = self.join_status.lock() {
             *st = status.clone();
@@ -334,6 +408,12 @@ impl CoopManager {
                     }
                     accept_res = listener.accept() => {
                         let Ok((tcp, _)) = accept_res else { break; };
+                        let need_reconnect = active_conn.close_reason().is_some();
+                        if need_reconnect {
+                            if let Ok(new_conn) = endpoint.connect(remote_addr.clone(), SKYLINE_COOP_ALPN).await {
+                                active_conn = new_conn;
+                            }
+                        }
                         let (mut send, mut recv) = match active_conn.open_bi().await {
                             Ok(pair) => pair,
                             Err(_) => {
@@ -372,6 +452,16 @@ impl CoopManager {
 
         Ok(status)
     }
+}
+
+pub async fn probe_tcp_port_open(port: u16) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(350),
+        connect_local_game_port(port),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
 }
 
 async fn connect_local_game_port(port: u16) -> Result<TcpStream, std::io::Error> {
@@ -531,6 +621,9 @@ mod tests {
             addrs: vec!["127.0.0.1:41234".to_string()],
             relay_url: None,
             mc_port: 25565,
+            mc_version: Some("1.21.4".to_string()),
+            engine: Some("Java".to_string()),
+            loader: Some("Fabric".to_string()),
         };
         let code = encode_coop_ticket(&t).unwrap();
         assert!(code.starts_with("SKY1-"));

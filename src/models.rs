@@ -253,4 +253,5 @@ pub enum LaunchProgress {
         total: usize,
     },
     Log(String),
+    Started,
 }
