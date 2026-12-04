@@ -330,7 +330,11 @@ pub async fn ensure_vanilla_client_and_server_jars(
     client: &Client,
     data_dir: &Path,
     mc_version: &str,
+    tx: Option<&Sender<LaunchProgress>>,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let (dummy_tx, _dummy_rx) = std::sync::mpsc::channel::<LaunchProgress>();
+    let log_tx = tx.unwrap_or(&dummy_tx);
+
     let json_path = ensure_vanilla_json(client, data_dir, mc_version).await?;
     let txt = tokio::fs::read_to_string(&json_path)
         .await
@@ -349,6 +353,14 @@ pub async fn ensure_vanilla_client_and_server_jars(
         ensure_file_downloaded(client, &dl.url, &server_jar, dl.sha1.as_deref(), dl.size).await?;
     } else {
         return Err(format!("Серверный JAR недоступен для Minecraft {mc_version}."));
+    }
+
+    let chain = load_version_chain(data_dir, mc_version)?;
+    let natives_dir = ver_dir.join("natives");
+    let _ = tokio::fs::create_dir_all(&natives_dir).await;
+    let _ = prepare_libraries(client, data_dir, &chain, &natives_dir, false, log_tx).await?;
+    if let Some(vanilla_json) = chain.last() {
+        let _ = prepare_assets(client, data_dir, vanilla_json, &ver_dir, log_tx).await?;
     }
 
     Ok((client_jar, server_jar))

@@ -14,8 +14,8 @@ fn main() {
     let rc_content =
         "1 ICON \"app.ico\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 0,3,4,0\n\
-         PRODUCTVERSION 0,3,4,0\n\
+         FILEVERSION 0,3,5,0\n\
+         PRODUCTVERSION 0,3,5,0\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -23,8 +23,8 @@ fn main() {
              BEGIN\n\
                VALUE \"ProductName\", \"Skyline Launcher Setup\"\n\
                VALUE \"FileDescription\", \"Skyline Launcher Setup\"\n\
-               VALUE \"FileVersion\", \"0.3.4\"\n\
-               VALUE \"ProductVersion\", \"0.3.4\"\n\
+               VALUE \"FileVersion\", \"0.3.5\"\n\
+               VALUE \"ProductVersion\", \"0.3.5\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

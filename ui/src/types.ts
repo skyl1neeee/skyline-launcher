@@ -206,6 +206,32 @@ export interface CloudLookupProfile {
   avatar_url: string | null;
 }
 
+export interface DiscoveredVersion {
+  id: string;
+  mc_version: string;
+  loader: ModLoader;
+  loader_version: string | null;
+  source: string;
+  json_path: string;
+  has_jar: boolean;
+}
+
+export interface DiscoveredBuild {
+  name: string;
+  mc_version: string;
+  loader: ModLoader;
+  loader_version: string | null;
+  source: string;
+  path: string;
+  mods_count: number;
+}
+
+export interface DiscoveredMinecraftDto {
+  versions: DiscoveredVersion[];
+  builds: DiscoveredBuild[];
+  scanned_locations: string[];
+}
+
 export interface JavaInstallation {
   path: string;
   major_version: number;

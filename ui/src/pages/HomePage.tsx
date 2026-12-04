@@ -13,10 +13,15 @@ import {
   Archive,
   Upload,
   Camera,
+  RefreshCw,
+  Download,
 } from "lucide-react";
 import { api } from "../api";
 import type {
   Account,
+  DiscoveredBuild,
+  DiscoveredMinecraftDto,
+  DiscoveredVersion,
   InstalledMod,
   Instance,
   JavaInstallation,
@@ -44,6 +49,11 @@ interface HomePageProps {
   onEditProfile: (inst: Instance) => void;
   onImportPack?: () => Promise<void>;
   onExportPack?: (id: string) => Promise<void>;
+  discoveredMc?: DiscoveredMinecraftDto | null;
+  scanningPc?: boolean;
+  onScanPc?: () => Promise<void>;
+  onImportDiscoveredVersion?: (ver: DiscoveredVersion) => Promise<void>;
+  onImportDiscoveredBuild?: (build: DiscoveredBuild) => Promise<void>;
   onPickAvatar?: (accountId: string) => Promise<void>;
   onNavigate: (tab: NavTab) => void;
 }
@@ -66,6 +76,11 @@ export function HomePage({
   onEditProfile,
   onImportPack,
   onExportPack,
+  discoveredMc = null,
+  scanningPc = false,
+  onScanPc,
+  onImportDiscoveredVersion,
+  onImportDiscoveredBuild,
   onPickAvatar,
   onNavigate,
 }: HomePageProps) {
@@ -399,14 +414,141 @@ export function HomePage({
               </div>
             </>
           ) : (
-            <div style={{ margin: "auto", textAlign: "center" }}>
-              <p style={{ color: "var(--text-secondary)" }}>У вас ещё нет сборок.</p>
-              <MagneticButton
-                className="studio-btn studio-btn-jade"
-                onClick={onOpenCreateProfile}
-              >
-                + Создать первую сборку
-              </MagneticButton>
+            <div style={{ display: "flex", flexDirection: "column", gap: 14, margin: "auto 0" }}>
+              <div>
+                <div
+                  className="font-mono"
+                  style={{ fontSize: 10.5, letterSpacing: "0.12em", color: "var(--accent)" }}
+                >
+                  {scanningPc
+                    ? "ПОИСК НА КОМПЬЮТЕРЕ..."
+                    : (discoveredMc?.builds.length || 0) + (discoveredMc?.versions.length || 0) > 0
+                    ? "НАЙДЕНО НА ВАШЕМ ПК"
+                    : "ЧИСТАЯ УСТАНОВКА"}
+                </div>
+                <h2 className="font-display" style={{ margin: "6px 0 4px", fontSize: 22 }}>
+                  {scanningPc
+                    ? "Ищем сборки и версии Minecraft..."
+                    : (discoveredMc?.builds.length || 0) + (discoveredMc?.versions.length || 0) > 0
+                    ? "Найдены установленные версии и сборки"
+                    : "Установленных версий и сборок не найдено"}
+                </h2>
+                <p style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)" }}>
+                  {scanningPc
+                    ? "Проверяем .minecraft, PrismLauncher, Modrinth App и CurseForge..."
+                    : (discoveredMc?.builds.length || 0) + (discoveredMc?.versions.length || 0) > 0
+                    ? "Добавьте найденную сборку или версию в один клик, либо установите новую."
+                    : "Установите Minecraft (Java Edition или Horizon Rust) либо импортируйте готовую сборку."}
+                </p>
+              </div>
+
+              {!scanningPc &&
+                ((discoveredMc?.builds.length || 0) > 0 ||
+                  (discoveredMc?.versions.length || 0) > 0) && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                      maxHeight: 195,
+                      overflowY: "auto",
+                      paddingRight: 4,
+                    }}
+                  >
+                    {discoveredMc?.builds.map((b, idx) => (
+                      <div
+                        key={`b-${idx}`}
+                        style={{
+                          padding: "9px 12px",
+                          borderRadius: 12,
+                          background: "rgba(5, 8, 14, 0.55)",
+                          border: "1px solid rgba(255,255,255,0.09)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 13.5, color: "#F8FAFC" }}>
+                            {b.name}
+                          </div>
+                          <div className="font-mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                            {b.mc_version} · {b.loader} · {b.mods_count} модов · {b.source}
+                          </div>
+                        </div>
+                        {onImportDiscoveredBuild && (
+                          <button
+                            className="studio-btn studio-btn-jade"
+                            style={{ padding: "6px 12px", fontSize: 12 }}
+                            onClick={() => onImportDiscoveredBuild(b)}
+                          >
+                            Добавить
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {discoveredMc?.versions.slice(0, 8).map((v, idx) => (
+                      <div
+                        key={`v-${idx}`}
+                        style={{
+                          padding: "9px 12px",
+                          borderRadius: 12,
+                          background: "rgba(5, 8, 14, 0.55)",
+                          border: "1px solid rgba(255,255,255,0.09)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 13.5, color: "#F8FAFC" }}>
+                            Minecraft {v.id}
+                          </div>
+                          <div className="font-mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                            {v.mc_version} · {v.loader} · {v.source}
+                          </div>
+                        </div>
+                        {onImportDiscoveredVersion && (
+                          <button
+                            className="studio-btn studio-btn-cobalt"
+                            style={{ padding: "6px 12px", fontSize: 12 }}
+                            onClick={() => onImportDiscoveredVersion(v)}
+                          >
+                            Добавить
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <MagneticButton
+                  className="studio-btn studio-btn-jade"
+                  onClick={onOpenCreateProfile}
+                >
+                  <Download size={15} />
+                  Установить Minecraft
+                </MagneticButton>
+                {onImportPack && (
+                  <button className="studio-btn" onClick={onImportPack}>
+                    <Upload size={14} />
+                    Импорт .zip / .mrpack
+                  </button>
+                )}
+                {onScanPc && (
+                  <button
+                    className="studio-btn"
+                    disabled={scanningPc}
+                    onClick={onScanPc}
+                  >
+                    <RefreshCw size={14} />
+                    Поиск на ПК
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </SpotlightCard>

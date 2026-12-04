@@ -7,6 +7,9 @@ import type {
   Account,
   CloudFriendsStateDto,
   CoopStateDto,
+  DiscoveredBuild,
+  DiscoveredMinecraftDto,
+  DiscoveredVersion,
   GameEngine,
   HorizonBuildInfo,
   InstalledMod,
@@ -160,6 +163,8 @@ export function App() {
     },
   });
   const [avatarDataUrls, setAvatarDataUrls] = useState<Record<string, string>>({});
+  const [discoveredMc, setDiscoveredMc] = useState<DiscoveredMinecraftDto | null>(null);
+  const [scanningPc, setScanningPc] = useState(false);
   const [cloudFriends, setCloudFriends] = useState<CloudFriendsStateDto>({
     requires_cloud_auth: true,
     cloud_username: null,
@@ -246,6 +251,14 @@ export function App() {
         setIsLaunching(state.is_launching);
         if (state.coop_state) setCoopState(state.coop_state);
         if (state.avatar_data_urls) setAvatarDataUrls(state.avatar_data_urls);
+        if (state.config.instances.length === 0) {
+          setScanningPc(true);
+          api
+            .scanPcMinecraft()
+            .then(setDiscoveredMc)
+            .catch(() => {})
+            .finally(() => setScanningPc(false));
+        }
         if (state.initial_tab) {
           setActiveTab(state.initial_tab);
         }
@@ -386,6 +399,44 @@ export function App() {
         setCustomBgDataUrl(res.data_url);
         showToast("Фоновое изображение обновлено!");
       }
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleScanPc = useCallback(async () => {
+    setScanningPc(true);
+    try {
+      const res = await api.scanPcMinecraft();
+      setDiscoveredMc(res);
+      const total = res.builds.length + res.versions.length;
+      if (total > 0) {
+        showToast(`Найдено на ПК: сборок ${res.builds.length}, версий ${res.versions.length}`);
+      } else {
+        showToast("Установленные версии и сборки на ПК не найдены");
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      setScanningPc(false);
+    }
+  }, [showToast]);
+
+  const handleImportDiscoveredVersion = async (ver: DiscoveredVersion) => {
+    try {
+      const next = await api.importDiscoveredVersion(ver);
+      setConfig(next);
+      showToast(`Версия ${ver.mc_version} добавлена в лаунчер!`);
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
+  const handleImportDiscoveredBuild = async (build: DiscoveredBuild) => {
+    try {
+      const next = await api.importDiscoveredBuild(build);
+      setConfig(next);
+      showToast(`Сборка «${build.name}» импортирована!`);
     } catch (e) {
       showToast(String(e), true);
     }
@@ -697,6 +748,11 @@ export function App() {
                       onEditProfile={setEditingInstance}
                       onImportPack={handleImportPack}
                       onExportPack={handleExportPack}
+                      discoveredMc={discoveredMc}
+                      scanningPc={scanningPc}
+                      onScanPc={handleScanPc}
+                      onImportDiscoveredVersion={handleImportDiscoveredVersion}
+                      onImportDiscoveredBuild={handleImportDiscoveredBuild}
                       onPickAvatar={async (id) => {
                         try {
                           const res = await api.pickAccountAvatar(id);

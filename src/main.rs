@@ -4,6 +4,7 @@ mod auth;
 mod cloud_auth;
 mod config;
 mod coop;
+mod discovery;
 mod horizon;
 mod java;
 mod minecraft;
@@ -29,6 +30,10 @@ use config::{
     save_config,
 };
 use coop::{probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager, CoopStateDto};
+use discovery::{
+    import_build_folders, import_version_into_data_dir, scan_pc_minecraft, DiscoveredBuild,
+    DiscoveredMinecraftDto, DiscoveredVersion,
+};
 use futures::stream::{FuturesUnordered, StreamExt};
 use horizon::{
     download_and_prepare_horizon, fetch_horizon_releases, get_horizon_mods_state,
@@ -1820,9 +1825,74 @@ fn coop_stop_join(state: State<'_, AppState>) -> CoopStateDto {
     state.coop.snapshot()
 }
 
+#[tauri::command]
+fn scan_pc_minecraft_cmd(state: State<'_, AppState>) -> Result<DiscoveredMinecraftDto, String> {
+    let data_dir = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?
+        .data_dir
+        .clone();
+    Ok(scan_pc_minecraft(&data_dir))
+}
+
+#[tauri::command]
+fn import_discovered_version(
+    state: State<'_, AppState>,
+    version: DiscoveredVersion,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let _ = import_version_into_data_dir(&cfg.data_dir, &version);
+    let label = format!("Minecraft {} ({:?})", version.mc_version, version.loader);
+    let inst = create_instance_record(
+        label,
+        version.mc_version,
+        version.loader,
+        version.loader_version,
+        cfg.default_memory_mb,
+        GameEngine::Java,
+        None,
+    );
+    let id = inst.id.clone();
+    cfg.instances.push(inst);
+    cfg.selected_instance_id = Some(id);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn import_discovered_build(
+    state: State<'_, AppState>,
+    build: DiscoveredBuild,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let inst = create_instance_record(
+        build.name.clone(),
+        build.mc_version,
+        build.loader,
+        build.loader_version,
+        cfg.default_memory_mb,
+        GameEngine::Java,
+        None,
+    );
+    let dst_dir = instance_dir(&cfg.data_dir, &inst);
+    let _ = import_build_folders(std::path::Path::new(&build.path), &dst_dir)?;
+    let id = inst.id.clone();
+    cfg.instances.push(inst);
+    cfg.selected_instance_id = Some(id);
+    save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.3.1")
+        .user_agent("skyline-launcher/0.3.5")
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();
@@ -1884,6 +1954,9 @@ fn main() {
             install_horizon_remote_mod,
             export_instance_pack,
             import_instance_pack,
+            scan_pc_minecraft_cmd,
+            import_discovered_version,
+            import_discovered_build,
             cloud_friends_list,
             cloud_friends_lookup,
             cloud_friend_send,

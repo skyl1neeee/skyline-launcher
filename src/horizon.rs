@@ -492,7 +492,7 @@ async fn prepare_horizon_resources_if_needed(
     emit(format!("Подготовка игровых данных Minecraft {mc_version} для Horizon..."));
 
     let (client_jar, server_jar) =
-        crate::minecraft::ensure_vanilla_client_and_server_jars(client, data_dir, mc_version)
+        crate::minecraft::ensure_vanilla_client_and_server_jars(client, data_dir, mc_version, tx)
             .await?;
 
     // Copy client.jar and libraries/manifest into horizon_root/.local/minecraft/<mc_version>

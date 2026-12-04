@@ -6,6 +6,9 @@ import type {
   CoopHostStatus,
   CoopJoinStatus,
   CoopStateDto,
+  DiscoveredBuild,
+  DiscoveredMinecraftDto,
+  DiscoveredVersion,
   ElyLoginDto,
   ExportPackDto,
   GameEngine,
@@ -170,10 +173,15 @@ export const api = {
   installHorizonRemoteMod: (instanceId: string, modId: string, downloadUrl: string) =>
     invoke<HorizonModsState>("install_horizon_remote_mod", { instanceId, modId, downloadUrl }),
 
-  // Import / Export Minecraft Builds
+  // Import / Export Minecraft Builds & PC Discovery
   exportInstancePack: (instanceId: string, includeWorlds = false) =>
     invoke<ExportPackDto>("export_instance_pack", { instanceId, includeWorlds }),
   importInstancePack: () => invoke<ImportPackDto>("import_instance_pack"),
+  scanPcMinecraft: () => invoke<DiscoveredMinecraftDto>("scan_pc_minecraft_cmd"),
+  importDiscoveredVersion: (version: DiscoveredVersion) =>
+    invoke<LauncherConfig>("import_discovered_version", { version }),
+  importDiscoveredBuild: (build: DiscoveredBuild) =>
+    invoke<LauncherConfig>("import_discovered_build", { build }),
 
   // Friends (Supabase Cloud Requests) & P2P Co-op without VPN/Hamachi
   cloudFriendsList: () => invoke<CloudFriendsStateDto>("cloud_friends_list"),

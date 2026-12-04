@@ -31,19 +31,8 @@ pub fn load_config() -> LauncherConfig {
         }
     }
     let mut cfg = LauncherConfig::default();
-    let starter = create_instance_record(
-        "Выживание (Fabric 1.21.4)".to_string(),
-        "1.21.4".to_string(),
-        ModLoader::Fabric,
-        None,
-        cfg.default_memory_mb,
-        GameEngine::Java,
-        None,
-    );
-    cfg.selected_instance_id = Some(starter.id.clone());
-    cfg.instances.push(starter);
 
-    // If Horizon (Rust) runtime is already present alongside launcher, add starter Horizon instance too
+    // If Horizon (Rust) runtime is already present alongside launcher, add starter Horizon instance
     if crate::horizon::detect_local_horizon_root().is_some() {
         let horizon_starter = create_instance_record(
             "Horizon Rust 26.3".to_string(),
@@ -54,6 +43,7 @@ pub fn load_config() -> LauncherConfig {
             GameEngine::RustHorizon,
             Some("local".to_string()),
         );
+        cfg.selected_instance_id = Some(horizon_starter.id.clone());
         cfg.instances.push(horizon_starter);
     }
 
