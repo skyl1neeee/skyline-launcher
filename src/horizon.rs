@@ -1143,11 +1143,16 @@ pub async fn launch_horizon_instance(
         }
     }
 
-    // Write player name for Horizon offline/nick identification
-    let _ = std::fs::write(
-        inst_dir.join("horizon-player.txt"),
-        format!("name:{}\n", account.username),
-    );
+    // Write player name & apply custom/remote skin (resource pack + Horizon native skin files)
+    crate::skins::prepare_skin_for_launch(
+        client,
+        &data_dir,
+        &inst_dir,
+        &account,
+        true,
+        Some(&tx),
+    )
+    .await;
 
     // Find prepared resources folder
     let mc_ver = &instance.mc_version;

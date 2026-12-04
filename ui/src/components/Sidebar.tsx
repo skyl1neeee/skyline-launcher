@@ -18,6 +18,7 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   activeAccount: Account | null;
   avatarDataUrls?: Record<string, string>;
+  skinDataUrls?: Record<string, string>;
   modsCount: number;
   friendsOnlineCount?: number;
   isLaunching: boolean;
@@ -39,6 +40,7 @@ export function Sidebar({
   onSelectTab,
   activeAccount,
   avatarDataUrls = {},
+  skinDataUrls = {},
   modsCount,
   friendsOnlineCount = 0,
   isLaunching,
@@ -215,6 +217,7 @@ export function Sidebar({
                   activeAccount.avatar_url ||
                   null
                 }
+                skinSrc={skinDataUrls[activeAccount.id] || null}
               />
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div
@@ -234,14 +237,18 @@ export function Sidebar({
                   style={{
                     fontSize: 10.5,
                     color:
-                      activeAccount.kind === "SkylineCloud"
-                        ? "#A3FF12"
+                      activeAccount.kind === "Microsoft"
+                        ? "#22C55E"
+                        : activeAccount.kind === "SkylineCloud"
+                        ? "var(--accent)"
                         : activeAccount.kind === "ElyBy"
                         ? "#38BDF8"
                         : "#F59E0B",
                   }}
                 >
-                  {activeAccount.kind === "SkylineCloud"
+                  {activeAccount.kind === "Microsoft"
+                    ? "MOJANG / MS"
+                    : activeAccount.kind === "SkylineCloud"
                     ? "SKYLINE CLOUD"
                     : activeAccount.kind === "ElyBy"
                     ? "ELY.BY"

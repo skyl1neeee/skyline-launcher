@@ -361,11 +361,13 @@ export interface InitialStateDto {
   coop_state: CoopStateDto;
   server_state?: LocalServerStatus;
   avatar_data_urls: Record<string, string>;
+  skin_data_urls?: Record<string, string>;
 }
 
 export interface AccountsMutationDto {
   config: LauncherConfig;
   avatar_data_urls: Record<string, string>;
+  skin_data_urls?: Record<string, string>;
 }
 
 export interface PickedBackgroundDto {
@@ -379,6 +381,7 @@ export interface ElyLoginDto {
   error: string | null;
   config: LauncherConfig | null;
   avatar_data_urls?: Record<string, string> | null;
+  skin_data_urls?: Record<string, string> | null;
 }
 
 export interface InstallModResultDto {

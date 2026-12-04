@@ -2,7 +2,7 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState } from "re
 import type { ErrorInfo, ReactNode } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { listen } from "@tauri-apps/api/event";
-import { api } from "./api";
+import { api, isTauriRuntime } from "./api";
 import type {
   Account,
   CloudFriendsStateDto,
@@ -179,6 +179,7 @@ export function App() {
     error: null,
   });
   const [avatarDataUrls, setAvatarDataUrls] = useState<Record<string, string>>({});
+  const [skinDataUrls, setSkinDataUrls] = useState<Record<string, string>>({});
   const [discoveredMc, setDiscoveredMc] = useState<DiscoveredMinecraftDto | null>(null);
   const [scanningPc, setScanningPc] = useState(false);
   const [cloudFriends, setCloudFriends] = useState<CloudFriendsStateDto>({
@@ -268,6 +269,7 @@ export function App() {
         if (state.coop_state) setCoopState(state.coop_state);
         if (state.server_state) setServerState(state.server_state);
         if (state.avatar_data_urls) setAvatarDataUrls(state.avatar_data_urls);
+        if (state.skin_data_urls) setSkinDataUrls(state.skin_data_urls);
         if (state.config.instances.length === 0) {
           setScanningPc(true);
           api
@@ -291,6 +293,10 @@ export function App() {
       .fetchHorizonReleases()
       .then(setHorizonBuilds)
       .catch(() => {});
+
+    if (!isTauriRuntime()) {
+      return;
+    }
 
     const unlistenLaunch = listen<LaunchEventDto>("launch-event", (ev) => {
       const payload = ev.payload;
@@ -704,6 +710,7 @@ export function App() {
             onSelectTab={setActiveTab}
             activeAccount={activeAccount}
             avatarDataUrls={avatarDataUrls}
+            skinDataUrls={skinDataUrls}
             modsCount={installedMods.filter((m) => m.enabled).length}
             friendsOnlineCount={
               (coopState.host.active ? coopState.host.active_peers : 0) +
@@ -752,6 +759,9 @@ export function App() {
                             null
                           : null
                       }
+                      skinSrc={
+                        activeAccount ? skinDataUrls[activeAccount.id] || null : null
+                      }
                       installedMods={installedMods}
                       javaInstallations={javaInstallations}
                       isLaunching={isLaunching}
@@ -776,6 +786,7 @@ export function App() {
                           if (res) {
                             setConfig(res.config);
                             setAvatarDataUrls(res.avatar_data_urls);
+                            if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                             showToast("Аватарка обновлена!");
                           }
                         } catch (e) {
@@ -895,20 +906,24 @@ export function App() {
                       accounts={config.accounts}
                       selectedAccountId={activeAccount?.id || null}
                       avatarDataUrls={avatarDataUrls}
+                      skinDataUrls={skinDataUrls}
                       onAccountsMutated={(dto) => {
                         setConfig(dto.config);
                         setAvatarDataUrls(dto.avatar_data_urls);
+                        if (dto.skin_data_urls) setSkinDataUrls(dto.skin_data_urls);
                       }}
                       onCloudRegister={async (username, password, email) => {
                         const res = await api.cloudRegister(username, password, email);
                         setConfig(res.config);
                         setAvatarDataUrls(res.avatar_data_urls);
+                        if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                         showToast(`Аккаунт Skyline Cloud «${username}» зарегистрирован!`);
                       }}
                       onCloudLogin={async (login, password) => {
                         const res = await api.cloudLogin(login, password);
                         setConfig(res.config);
                         setAvatarDataUrls(res.avatar_data_urls);
+                        if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                         showToast("Успешный вход в Skyline Cloud!");
                       }}
                       onCreateOffline={async (nick) => {
@@ -916,6 +931,7 @@ export function App() {
                           const res = await api.createOffline(nick);
                           setConfig(res.config);
                           setAvatarDataUrls(res.avatar_data_urls);
+                          if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                           showToast(`Создан оффлайн-аккаунт «${nick.trim()}»`);
                         } catch (e) {
                           showToast(String(e), true);
@@ -927,6 +943,9 @@ export function App() {
                           setConfig(res.config);
                           if (res.avatar_data_urls) {
                             setAvatarDataUrls(res.avatar_data_urls);
+                          }
+                          if (res.skin_data_urls) {
+                            setSkinDataUrls(res.skin_data_urls);
                           }
                           showToast("Успешный вход через Ely.by!");
                         }
@@ -941,6 +960,7 @@ export function App() {
                           const res = await api.selectAccount(id);
                           setConfig(res.config);
                           setAvatarDataUrls(res.avatar_data_urls);
+                          if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                         } catch (e) {
                           showToast(String(e), true);
                         }
@@ -950,6 +970,7 @@ export function App() {
                           const res = await api.deleteAccount(id);
                           setConfig(res.config);
                           setAvatarDataUrls(res.avatar_data_urls);
+                          if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                           showToast("Аккаунт удалён");
                         } catch (e) {
                           showToast(String(e), true);
@@ -961,6 +982,7 @@ export function App() {
                           if (res) {
                             setConfig(res.config);
                             setAvatarDataUrls(res.avatar_data_urls);
+                            if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                             showToast("Аватарка обновлена!");
                           }
                         } catch (e) {
@@ -972,6 +994,7 @@ export function App() {
                           const res = await api.clearAccountAvatar(id);
                           setConfig(res.config);
                           setAvatarDataUrls(res.avatar_data_urls);
+                          if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                           showToast("Аватарка сброшена");
                         } catch (e) {
                           showToast(String(e), true);

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  Account,
   AccountsMutationDto,
   CloudFriendsStateDto,
   CloudLookupProfile,
@@ -34,80 +35,756 @@ import type {
   ServerAndCoopDto,
   ThemeSettings,
 } from "./types";
+import {
+  SKIN_PRESETS,
+  generatePresetSkinDataUrl,
+  validateSkinDimensions,
+} from "./utils/skinPresets";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// ---------------------------------------------------------------------------
+// Clean browser-preview fallback (ONLY active when running Vite in a browser
+// without the Tauri desktop shell; desktop Tauri builds always call invoke()).
+// ---------------------------------------------------------------------------
+interface PreviewStore {
+  config: LauncherConfig;
+  avatarDataUrls: Record<string, string>;
+  skinDataUrls: Record<string, string>;
+  modsByInstance: Record<string, InstalledMod[]>;
+}
+
+let previewStore: PreviewStore | null = null;
+
+function makeOfflineUuid(name: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 2246822519) >>> 0;
+  }
+  const hex =
+    h1.toString(16).padStart(8, "0") +
+    h2.toString(16).padStart(8, "0") +
+    ((h1 ^ 0x4a1f3c2d) >>> 0).toString(16).padStart(8, "0") +
+    ((h2 ^ 0x8b2e5d71) >>> 0).toString(16).padStart(8, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-3${hex.slice(13, 16)}-8${hex.slice(
+    17,
+    20
+  )}-${hex.slice(20, 32)}`;
+}
+
+function getPreviewStore(): PreviewStore {
+  if (previewStore) return previewStore;
+
+  const defaultSkin1 =
+    typeof document !== "undefined"
+      ? generatePresetSkinDataUrl(SKIN_PRESETS[0])
+      : "";
+  const defaultSkin2 =
+    typeof document !== "undefined"
+      ? generatePresetSkinDataUrl(SKIN_PRESETS[2])
+      : "";
+
+  const acc1: Account = {
+    id: "acc-skyline-1",
+    kind: "SkylineCloud",
+    username: "nikita26",
+    uuid: makeOfflineUuid("nikita26"),
+    ely_login: "nikita26@skyline.gg",
+    access_token: "preview-cloud-token",
+    client_token: null,
+    avatar_path: null,
+    avatar_url: null,
+    skin_path: "skins/acc-skyline-1.png",
+    skin_variant: "classic",
+    remote_user_id: "usr-skyline-26",
+    created_at: new Date().toISOString(),
+  };
+
+  const acc2: Account = {
+    id: "acc-offline-2",
+    kind: "Offline",
+    username: "CobaltRunner",
+    uuid: makeOfflineUuid("CobaltRunner"),
+    ely_login: null,
+    access_token: null,
+    client_token: null,
+    avatar_path: null,
+    avatar_url: null,
+    skin_path: "skins/acc-offline-2.png",
+    skin_variant: "slim",
+    remote_user_id: null,
+    created_at: new Date().toISOString(),
+  };
+
+  const now = new Date().toISOString();
+  const config: LauncherConfig = {
+    data_dir: "C:\\Users\\Player\\AppData\\Roaming\\SkylineLauncher",
+    selected_account_id: acc1.id,
+    selected_instance_id: "inst-horizon-26-3",
+    accounts: [acc1, acc2],
+    instances: [
+      {
+        id: "inst-horizon-26-3",
+        name: "Horizon Rust 26.3",
+        mc_version: "26.3",
+        loader: "Vanilla",
+        loader_version: null,
+        memory_mb: 4096,
+        java_path: null,
+        jvm_args: "",
+        window_width: 1280,
+        window_height: 720,
+        created_at: now,
+        engine: "RustHorizon",
+        horizon_channel: "nightly",
+        horizon_render_distance: 14,
+        horizon_creative: false,
+        horizon_world: "SkylineWorld",
+        auto_server: null,
+      },
+      {
+        id: "inst-fabric-1-21-4",
+        name: "Выживание (Fabric 1.21.4)",
+        mc_version: "1.21.4",
+        loader: "Fabric",
+        loader_version: "0.16.10",
+        memory_mb: 4096,
+        java_path: null,
+        jvm_args: "-XX:+UseG1GC",
+        window_width: 1280,
+        window_height: 720,
+        created_at: now,
+        engine: "Java",
+        horizon_channel: null,
+        horizon_render_distance: null,
+        horizon_creative: false,
+        horizon_world: null,
+        auto_server: null,
+      },
+      {
+        id: "inst-horizon-alpha",
+        name: "Horizon Rust (Alpha)",
+        mc_version: "26.1",
+        loader: "Vanilla",
+        loader_version: null,
+        memory_mb: 4096,
+        java_path: null,
+        jvm_args: "",
+        window_width: 1280,
+        window_height: 720,
+        created_at: now,
+        engine: "RustHorizon",
+        horizon_channel: "alpha",
+        horizon_render_distance: 12,
+        horizon_creative: true,
+        horizon_world: "CreativeLab",
+        auto_server: null,
+      },
+    ],
+    default_memory_mb: 4096,
+    close_on_launch: false,
+    show_snapshots: false,
+    custom_cursor: false,
+    reduced_motion: false,
+    theme: {
+      preset_id: "skyline-crimson",
+      accent_hex: "#A3FF12",
+      accent_secondary_hex: "#45FF2A",
+      backdrop_style: "skyline",
+      custom_bg_path: null,
+      glass_blur: 24,
+      glass_opacity: 62,
+      bg_blur: 8,
+      card_radius: 18,
+      metallic_sheen: true,
+      spotlight_enabled: true,
+      tilt_enabled: true,
+    },
+    friends: [],
+    favorite_friend_ids: [],
+  };
+
+  previewStore = {
+    config,
+    avatarDataUrls: {},
+    skinDataUrls: {
+      ...(defaultSkin1 ? { [acc1.id]: defaultSkin1 } : {}),
+      ...(defaultSkin2 ? { [acc2.id]: defaultSkin2 } : {}),
+    },
+    modsByInstance: {
+      "inst-fabric-1-21-4": [
+        {
+          file_name: "sodium-fabric-0.6.5.jar",
+          file_path: "mods/sodium-fabric-0.6.5.jar",
+          enabled: true,
+          name: "Sodium",
+          version: "0.6.5",
+          mod_id: "sodium",
+          description: "Высокопроизводительный рендер для Minecraft",
+          loader_hint: "Fabric",
+          size_bytes: 1254000,
+          modrinth_project_id: "AANobbMI",
+          modrinth_version_id: null,
+        },
+        {
+          file_name: "iris-fabric-1.8.8.jar",
+          file_path: "mods/iris-fabric-1.8.8.jar",
+          enabled: true,
+          name: "Iris Shaders",
+          version: "1.8.8",
+          mod_id: "iris",
+          description: "Современные шейдеры, совместимые с Sodium",
+          loader_hint: "Fabric",
+          size_bytes: 2840000,
+          modrinth_project_id: "YL57xq9U",
+          modrinth_version_id: null,
+        },
+      ],
+    },
+  };
+  return previewStore;
+}
+
+function previewMutationDto(): AccountsMutationDto {
+  const store = getPreviewStore();
+  return {
+    config: {
+      ...store.config,
+      accounts: store.config.accounts.map((a) => ({ ...a })),
+      instances: store.config.instances.map((i) => ({ ...i })),
+    },
+    avatar_data_urls: { ...store.avatarDataUrls },
+    skin_data_urls: { ...store.skinDataUrls },
+  };
+}
+
+function pickBrowserImageFile(accept: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = accept;
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(typeof reader.result === "string" ? reader.result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  });
+}
+
+function validateDataUrlSkin(dataUrl: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const check = validateSkinDimensions(img.naturalWidth, img.naturalHeight);
+      if (!check.valid) {
+        reject(new Error(check.reason || "Некорректный размер скина Minecraft"));
+      } else {
+        resolve();
+      }
+    };
+    img.onerror = () => reject(new Error("Не удалось прочитать PNG-файл скина"));
+    img.src = dataUrl;
+  });
+}
 
 export const api = {
-  getInitialState: () => invoke<InitialStateDto>("get_initial_state"),
+  getInitialState: async (): Promise<InitialStateDto> => {
+    if (isTauriRuntime()) {
+      return invoke<InitialStateDto>("get_initial_state");
+    }
+    const store = getPreviewStore();
+    return {
+      config: { ...store.config },
+      java_installations: [
+        {
+          path: "C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\javaw.exe",
+          major_version: 21,
+          full_version: "21.0.6+7-LTS",
+          vendor: "Adoptium Temurin",
+        },
+      ],
+      vanilla_mods_dir: null,
+      is_launching: false,
+      initial_tab: "home",
+      custom_bg_data_url: null,
+      horizon_local_available: true,
+      horizon_local_mc_version: "26.3",
+      coop_state: {
+        host: {
+          active: false,
+          local_port: 25565,
+          room_code: null,
+          upnp_addr: null,
+          upnp_note: null,
+          active_peers: 0,
+          total_connections: 0,
+          status_text: "Туннель не запущен",
+        },
+        join: {
+          active: false,
+          host_nick: "",
+          room_name: "",
+          local_connect_addr: null,
+          active_streams: 0,
+          status_text: "Нет подключения",
+        },
+      },
+      avatar_data_urls: { ...store.avatarDataUrls },
+      skin_data_urls: { ...store.skinDataUrls },
+    };
+  },
 
-  windowMinimize: () => invoke<void>("window_minimize"),
-  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
-  windowClose: () => invoke<void>("window_close"),
-  openFolder: (path: string) => invoke<void>("open_folder", { path }),
+  windowMinimize: () =>
+    isTauriRuntime() ? invoke<void>("window_minimize") : Promise.resolve(),
+  windowToggleMaximize: () =>
+    isTauriRuntime() ? invoke<boolean>("window_toggle_maximize") : Promise.resolve(false),
+  windowClose: () =>
+    isTauriRuntime() ? invoke<void>("window_close") : Promise.resolve(),
+  openFolder: (path: string) =>
+    isTauriRuntime() ? invoke<void>("open_folder", { path }) : Promise.resolve(),
   openInstanceFolder: (instanceId: string) =>
-    invoke<void>("open_instance_folder", { instanceId }),
-  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+    isTauriRuntime()
+      ? invoke<void>("open_instance_folder", { instanceId })
+      : Promise.resolve(),
+  openExternalUrl: (url: string) =>
+    isTauriRuntime() ? invoke<void>("open_external_url", { url }) : Promise.resolve(),
 
-  saveSettings: (params: {
+  saveSettings: async (params: {
     defaultMemoryMb: number;
     closeOnLaunch: boolean;
     showSnapshots: boolean;
     customCursor: boolean;
     reducedMotion: boolean;
-  }) => invoke<LauncherConfig>("save_settings", params),
+  }) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("save_settings", params);
+    const store = getPreviewStore();
+    store.config = {
+      ...store.config,
+      default_memory_mb: params.defaultMemoryMb,
+      close_on_launch: params.closeOnLaunch,
+      show_snapshots: params.showSnapshots,
+      custom_cursor: params.customCursor,
+      reduced_motion: params.reducedMotion,
+    };
+    return { ...store.config };
+  },
 
-  saveTheme: (theme: ThemeSettings) =>
-    invoke<LauncherConfig>("save_theme", { theme }),
+  saveTheme: async (theme: ThemeSettings) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("save_theme", { theme });
+    const store = getPreviewStore();
+    store.config = { ...store.config, theme };
+    return { ...store.config };
+  },
 
   pickBackgroundImage: () =>
-    invoke<PickedBackgroundDto | null>("pick_background_image"),
+    isTauriRuntime()
+      ? invoke<PickedBackgroundDto | null>("pick_background_image")
+      : Promise.resolve(null),
 
-  pickDataDir: () => invoke<InitialStateDto | null>("pick_data_dir"),
-  pickJavaExe: () => invoke<string | null>("pick_java_exe"),
+  pickDataDir: () =>
+    isTauriRuntime()
+      ? invoke<InitialStateDto | null>("pick_data_dir")
+      : Promise.resolve(null),
+  pickJavaExe: () =>
+    isTauriRuntime() ? invoke<string | null>("pick_java_exe") : Promise.resolve(null),
 
-  createOffline: (username: string) =>
-    invoke<AccountsMutationDto>("create_offline", { username }),
-  loginEly: (login: string, password: string, totpCode: string | null) =>
-    invoke<ElyLoginDto>("login_ely", { login, password, totpCode }),
-  cloudRegister: (username: string, password: string, email: string | null) =>
-    invoke<AccountsMutationDto>("cloud_register", { username, password, email }),
-  cloudLogin: (login: string, password: string) =>
-    invoke<AccountsMutationDto>("cloud_login", { login, password }),
-  selectAccount: (accountId: string) =>
-    invoke<AccountsMutationDto>("select_account", { accountId }),
-  deleteAccount: (accountId: string) =>
-    invoke<AccountsMutationDto>("delete_account", { accountId }),
-  pickAccountAvatar: (accountId: string) =>
-    invoke<AccountsMutationDto | null>("pick_account_avatar", { accountId }),
-  clearAccountAvatar: (accountId: string) =>
-    invoke<AccountsMutationDto>("clear_account_avatar_cmd", { accountId }),
-  msStartLogin: () =>
-    invoke<{
-      device_code: string;
-      user_code: string;
-      verification_uri: string;
-      expires_in: number;
-      interval: number;
-    }>("ms_start_login"),
-  msPollLogin: (deviceCode: string) =>
-    invoke<{
-      status: string;
-      accounts: AccountsMutationDto | null;
-      message: string | null;
-    }>("ms_poll_login", { deviceCode }),
-  pickAndSetSkin: (accountId: string, variant: "classic" | "slim") =>
-    invoke<AccountsMutationDto | null>("pick_and_set_skin", {
-      accountId,
-      variant,
-    }),
-  getSkinDataUrl: (accountId: string) =>
-    invoke<string | null>("get_skin_data_url", { accountId }),
-  syncAccountSkin: (accountId: string) =>
-    invoke<AccountsMutationDto | null>("sync_account_skin", { accountId }),
+  createOffline: async (username: string) => {
+    if (isTauriRuntime()) return invoke<AccountsMutationDto>("create_offline", { username });
+    const trimmed = username.trim();
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(trimmed)) {
+      throw new Error("Ник должен быть от 3 до 16 символов (латиница, цифры, _).");
+    }
+    const store = getPreviewStore();
+    const id = `acc-offline-${Date.now()}`;
+    const newAcc: Account = {
+      id,
+      kind: "Offline",
+      username: trimmed,
+      uuid: makeOfflineUuid(trimmed),
+      ely_login: null,
+      access_token: null,
+      client_token: null,
+      avatar_path: null,
+      avatar_url: null,
+      skin_path: null,
+      skin_variant: "classic",
+      remote_user_id: null,
+      created_at: new Date().toISOString(),
+    };
+    store.config.accounts = [...store.config.accounts, newAcc];
+    store.config.selected_account_id = id;
+    return previewMutationDto();
+  },
 
-  fetchVersions: () => invoke<McVersionEntry[]>("fetch_versions"),
+  loginEly: async (login: string, password: string, totpCode: string | null) => {
+    if (isTauriRuntime()) {
+      return invoke<ElyLoginDto>("login_ely", { login, password, totpCode });
+    }
+    const trimmed = login.trim();
+    if (!trimmed || !password) {
+      return {
+        ok: false,
+        needs_two_factor: false,
+        error: "Введите логин и пароль Ely.by.",
+        config: null,
+        avatar_data_urls: null,
+        skin_data_urls: null,
+      };
+    }
+    const nick = trimmed.split("@")[0].replace(/[^A-Za-z0-9_]/g, "").slice(0, 16) || "ElyPlayer";
+    const store = getPreviewStore();
+    const id = `acc-ely-${Date.now()}`;
+    const newAcc: Account = {
+      id,
+      kind: "ElyBy",
+      username: nick,
+      uuid: makeOfflineUuid(nick),
+      ely_login: trimmed,
+      access_token: "preview-ely-token",
+      client_token: "preview-ely-client",
+      avatar_path: null,
+      avatar_url: null,
+      skin_path: `skins/${id}.png`,
+      skin_variant: "classic",
+      remote_user_id: null,
+      created_at: new Date().toISOString(),
+    };
+    store.config.accounts = [...store.config.accounts, newAcc];
+    store.config.selected_account_id = id;
+    store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[2]);
+    const dto = previewMutationDto();
+    return {
+      ok: true,
+      needs_two_factor: false,
+      error: null,
+      config: dto.config,
+      avatar_data_urls: dto.avatar_data_urls,
+      skin_data_urls: dto.skin_data_urls,
+    };
+  },
+
+  cloudRegister: async (username: string, password: string, email: string | null) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("cloud_register", { username, password, email });
+    }
+    const trimmed = username.trim();
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(trimmed)) {
+      throw new Error("Никнейм должен содержать от 3 до 16 латинских символов.");
+    }
+    if (password.length < 6) {
+      throw new Error("Пароль должен содержать минимум 6 символов.");
+    }
+    const store = getPreviewStore();
+    const id = `acc-cloud-${Date.now()}`;
+    const newAcc: Account = {
+      id,
+      kind: "SkylineCloud",
+      username: trimmed,
+      uuid: makeOfflineUuid(trimmed),
+      ely_login: email || null,
+      access_token: "preview-cloud-token",
+      client_token: null,
+      avatar_path: null,
+      avatar_url: null,
+      skin_path: `skins/${id}.png`,
+      skin_variant: "classic",
+      remote_user_id: `usr-${Date.now()}`,
+      created_at: new Date().toISOString(),
+    };
+    store.config.accounts = [...store.config.accounts, newAcc];
+    store.config.selected_account_id = id;
+    store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[0]);
+    return previewMutationDto();
+  },
+
+  cloudLogin: async (login: string, password: string) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("cloud_login", { login, password });
+    }
+    const trimmed = login.trim();
+    if (!trimmed || !password) {
+      throw new Error("Введите никнейм (или e-mail) и пароль.");
+    }
+    const nick = trimmed.split("@")[0].replace(/[^A-Za-z0-9_]/g, "").slice(0, 16) || "SkylineUser";
+    const store = getPreviewStore();
+    const existing = store.config.accounts.find(
+      (a) => a.kind === "SkylineCloud" && a.username.toLowerCase() === nick.toLowerCase()
+    );
+    if (existing) {
+      store.config.selected_account_id = existing.id;
+      return previewMutationDto();
+    }
+    const id = `acc-cloud-${Date.now()}`;
+    store.config.accounts = [
+      ...store.config.accounts,
+      {
+        id,
+        kind: "SkylineCloud",
+        username: nick,
+        uuid: makeOfflineUuid(nick),
+        ely_login: trimmed.includes("@") ? trimmed : null,
+        access_token: "preview-cloud-token",
+        client_token: null,
+        avatar_path: null,
+        avatar_url: null,
+        skin_path: `skins/${id}.png`,
+        skin_variant: "classic",
+        remote_user_id: `usr-${Date.now()}`,
+        created_at: new Date().toISOString(),
+      },
+    ];
+    store.config.selected_account_id = id;
+    store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[0]);
+    return previewMutationDto();
+  },
+
+  selectAccount: async (accountId: string) => {
+    if (isTauriRuntime()) return invoke<AccountsMutationDto>("select_account", { accountId });
+    const store = getPreviewStore();
+    store.config.selected_account_id = accountId;
+    return previewMutationDto();
+  },
+
+  deleteAccount: async (accountId: string) => {
+    if (isTauriRuntime()) return invoke<AccountsMutationDto>("delete_account", { accountId });
+    const store = getPreviewStore();
+    store.config.accounts = store.config.accounts.filter((a) => a.id !== accountId);
+    delete store.avatarDataUrls[accountId];
+    delete store.skinDataUrls[accountId];
+    if (store.config.selected_account_id === accountId) {
+      store.config.selected_account_id = store.config.accounts[0]?.id ?? null;
+    }
+    return previewMutationDto();
+  },
+
+  pickAccountAvatar: async (accountId: string) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto | null>("pick_account_avatar", { accountId });
+    }
+    const dataUrl = await pickBrowserImageFile("image/png,image/jpeg,image/webp");
+    if (!dataUrl) return null;
+    const store = getPreviewStore();
+    store.avatarDataUrls[accountId] = dataUrl;
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId ? { ...a, avatar_path: `avatars/${accountId}.png` } : a
+    );
+    return previewMutationDto();
+  },
+
+  clearAccountAvatar: async (accountId: string) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("clear_account_avatar_cmd", { accountId });
+    }
+    const store = getPreviewStore();
+    delete store.avatarDataUrls[accountId];
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId ? { ...a, avatar_path: null, avatar_url: null } : a
+    );
+    return previewMutationDto();
+  },
+
+  msStartLogin: async () => {
+    if (isTauriRuntime()) {
+      return invoke<{
+        device_code: string;
+        user_code: string;
+        verification_uri: string;
+        expires_in: number;
+        interval: number;
+      }>("ms_start_login");
+    }
+    return {
+      device_code: "preview-device-code",
+      user_code: "SKY7-LM9Q",
+      verification_uri: "https://www.microsoft.com/link",
+      expires_in: 900,
+      interval: 5,
+    };
+  },
+
+  msPollLogin: async (deviceCode: string) => {
+    if (isTauriRuntime()) {
+      return invoke<{
+        status: string;
+        accounts: AccountsMutationDto | null;
+        message: string | null;
+      }>("ms_poll_login", { deviceCode });
+    }
+    const store = getPreviewStore();
+    const id = `acc-ms-${Date.now()}`;
+    store.config.accounts = [
+      ...store.config.accounts,
+      {
+        id,
+        kind: "Microsoft",
+        username: "SkylinePro",
+        uuid: makeOfflineUuid("SkylinePro"),
+        ely_login: null,
+        access_token: "preview-ms-token",
+        client_token: null,
+        avatar_path: null,
+        avatar_url: null,
+        skin_path: `skins/${id}.png`,
+        skin_variant: "classic",
+        remote_user_id: null,
+        created_at: new Date().toISOString(),
+      },
+    ];
+    store.config.selected_account_id = id;
+    store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[4]);
+    return {
+      status: "authorized",
+      accounts: previewMutationDto(),
+      message: null,
+    };
+  },
+
+  pickAndSetSkin: async (accountId: string, variant: "classic" | "slim") => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto | null>("pick_and_set_skin", {
+        accountId,
+        variant,
+      });
+    }
+    const dataUrl = await pickBrowserImageFile("image/png");
+    if (!dataUrl) return null;
+    await validateDataUrlSkin(dataUrl);
+    const store = getPreviewStore();
+    store.skinDataUrls[accountId] = dataUrl;
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId
+        ? { ...a, skin_path: `skins/${accountId}.png`, skin_variant: variant }
+        : a
+    );
+    return previewMutationDto();
+  },
+
+  fetchSkinByNickname: async (
+    accountId: string,
+    nickname: string,
+    variant: "classic" | "slim"
+  ) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("fetch_skin_by_nickname", {
+        accountId,
+        nickname,
+        variant,
+      });
+    }
+    const trimmed = nickname.trim();
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(trimmed)) {
+      throw new Error("Никнейм для поиска скина должен быть 3–16 символов (латиница, цифры, _).");
+    }
+    // Try fetching real skin from Minotar in browser; if blocked/offline, fall back to a deterministic preset
+    let dataUrl = "";
+    try {
+      const resp = await fetch(`https://minotar.net/skin/${encodeURIComponent(trimmed)}`);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("read error"));
+          reader.readAsDataURL(blob);
+        });
+      }
+    } catch {
+      // Fallback below
+    }
+    if (!dataUrl) {
+      let hash = 0;
+      for (let i = 0; i < trimmed.length; i++) hash = (hash * 31 + trimmed.charCodeAt(i)) >>> 0;
+      const preset = SKIN_PRESETS[hash % SKIN_PRESETS.length];
+      dataUrl = generatePresetSkinDataUrl(preset);
+    }
+    const store = getPreviewStore();
+    store.skinDataUrls[accountId] = dataUrl;
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId
+        ? { ...a, skin_path: `skins/${accountId}.png`, skin_variant: variant }
+        : a
+    );
+    return previewMutationDto();
+  },
+
+  setSkinFromDataUrl: async (
+    accountId: string,
+    dataUrl: string,
+    variant: "classic" | "slim"
+  ) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("set_skin_from_data_url", {
+        accountId,
+        dataUrl,
+        variant,
+      });
+    }
+    await validateDataUrlSkin(dataUrl);
+    const store = getPreviewStore();
+    store.skinDataUrls[accountId] = dataUrl;
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId
+        ? { ...a, skin_path: `skins/${accountId}.png`, skin_variant: variant }
+        : a
+    );
+    return previewMutationDto();
+  },
+
+  setSkinVariant: async (accountId: string, variant: "classic" | "slim") => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("set_skin_variant", {
+        accountId,
+        variant,
+      });
+    }
+    const store = getPreviewStore();
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId ? { ...a, skin_variant: variant } : a
+    );
+    return previewMutationDto();
+  },
+
+  clearAccountSkin: async (accountId: string) => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto>("clear_account_skin", { accountId });
+    }
+    const store = getPreviewStore();
+    delete store.skinDataUrls[accountId];
+    store.config.accounts = store.config.accounts.map((a) =>
+      a.id === accountId ? { ...a, skin_path: null, skin_variant: null } : a
+    );
+    return previewMutationDto();
+  },
+
+  fetchVersions: async () => {
+    if (isTauriRuntime()) return invoke<McVersionEntry[]>("fetch_versions");
+    return [
+      { id: "1.21.4", type: "release", url: "", releaseTime: "2024-12-03" },
+      { id: "1.21.1", type: "release", url: "", releaseTime: "2024-08-08" },
+      { id: "1.20.4", type: "release", url: "", releaseTime: "2023-12-07" },
+    ];
+  },
+
   fetchLoaders: (loader: ModLoader, mcVersion: string) =>
-    invoke<string[]>("fetch_loaders", { loader, mcVersion }),
+    isTauriRuntime()
+      ? invoke<string[]>("fetch_loaders", { loader, mcVersion })
+      : Promise.resolve(["0.16.10", "0.16.9"]),
 
-  createInstance: (params: {
+  createInstance: async (params: {
     name: string;
     mcVersion: string;
     loader: ModLoader;
@@ -115,9 +792,33 @@ export const api = {
     memoryMb: number;
     engine?: GameEngine;
     horizonChannel?: string | null;
-  }) => invoke<LauncherConfig>("create_instance", params),
+  }) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("create_instance", params);
+    const store = getPreviewStore();
+    const id = `inst-${Date.now()}`;
+    store.config.instances = [
+      ...store.config.instances,
+      {
+        id,
+        name: params.name,
+        mc_version: params.mcVersion,
+        loader: params.loader,
+        loader_version: params.loaderVersion,
+        memory_mb: params.memoryMb,
+        java_path: null,
+        jvm_args: "",
+        window_width: 1280,
+        window_height: 720,
+        created_at: new Date().toISOString(),
+        engine: params.engine ?? "Java",
+        horizon_channel: params.horizonChannel ?? null,
+      },
+    ];
+    store.config.selected_instance_id = id;
+    return { ...store.config };
+  },
 
-  updateInstance: (params: {
+  updateInstance: async (params: {
     id: string;
     name: string;
     memoryMb: number;
@@ -130,16 +831,54 @@ export const api = {
     horizonCreative?: boolean | null;
     horizonWorld?: string | null;
     autoServer?: string | null;
-  }) => invoke<LauncherConfig>("update_instance", params),
+  }) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("update_instance", params);
+    const store = getPreviewStore();
+    store.config.instances = store.config.instances.map((i) =>
+      i.id === params.id
+        ? {
+            ...i,
+            name: params.name,
+            memory_mb: params.memoryMb,
+            java_path: params.javaPath,
+            jvm_args: params.jvmArgs,
+            window_width: params.windowWidth,
+            window_height: params.windowHeight,
+            horizon_channel: params.horizonChannel ?? i.horizon_channel,
+            horizon_render_distance:
+              params.horizonRenderDistance ?? i.horizon_render_distance,
+            horizon_creative: params.horizonCreative ?? i.horizon_creative,
+            horizon_world: params.horizonWorld ?? i.horizon_world,
+            auto_server: params.autoServer ?? i.auto_server,
+          }
+        : i
+    );
+    return { ...store.config };
+  },
 
-  selectInstance: (instanceId: string) =>
-    invoke<LauncherConfig>("select_instance", { instanceId }),
-  deleteInstance: (instanceId: string) =>
-    invoke<LauncherConfig>("delete_instance", { instanceId }),
+  selectInstance: async (instanceId: string) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("select_instance", { instanceId });
+    const store = getPreviewStore();
+    store.config.selected_instance_id = instanceId;
+    return { ...store.config };
+  },
 
-  rescanJava: () => invoke<JavaInstallation[]>("rescan_java"),
+  deleteInstance: async (instanceId: string) => {
+    if (isTauriRuntime()) return invoke<LauncherConfig>("delete_instance", { instanceId });
+    const store = getPreviewStore();
+    store.config.instances = store.config.instances.filter((i) => i.id !== instanceId);
+    if (store.config.selected_instance_id === instanceId) {
+      store.config.selected_instance_id = store.config.instances[0]?.id ?? null;
+    }
+    return { ...store.config };
+  },
+
+  rescanJava: () =>
+    isTauriRuntime() ? invoke<JavaInstallation[]>("rescan_java") : Promise.resolve([]),
   installAdoptiumJava: (majorVersion: number) =>
-    invoke<JavaInstallation[]>("install_adoptium_java", { majorVersion }),
+    isTauriRuntime()
+      ? invoke<JavaInstallation[]>("install_adoptium_java", { majorVersion })
+      : Promise.resolve([]),
 
   searchMods: (params: {
     query: string;
@@ -149,44 +888,95 @@ export const api = {
     sort: string;
     offset: number;
     limit: number;
-  }) => invoke<ModrinthSearchResponse>("search_mods", params),
+  }) =>
+    isTauriRuntime()
+      ? invoke<ModrinthSearchResponse>("search_mods", params)
+      : Promise.resolve({ hits: [], total_hits: 0 }),
 
   getModVersions: (params: {
     projectId: string;
     mcVersion: string;
     loader: ModLoader;
     projectType: string;
-  }) => invoke<ModrinthVersion[]>("get_mod_versions", params),
+  }) =>
+    isTauriRuntime()
+      ? invoke<ModrinthVersion[]>("get_mod_versions", params)
+      : Promise.resolve([]),
 
   installMod: (params: {
     instanceId: string;
     projectId: string;
     explicitVersionId: string | null;
     projectType: string;
-  }) => invoke<InstallModResultDto>("install_mod", params),
+  }) =>
+    isTauriRuntime()
+      ? invoke<InstallModResultDto>("install_mod", params)
+      : Promise.resolve({ installed_files: [], installed_mods: [] }),
 
-  listInstalledMods: (instanceId: string) =>
-    invoke<InstalledMod[]>("list_installed_mods", { instanceId }),
+  listInstalledMods: async (instanceId: string) => {
+    if (isTauriRuntime()) return invoke<InstalledMod[]>("list_installed_mods", { instanceId });
+    const store = getPreviewStore();
+    return store.modsByInstance[instanceId] || [];
+  },
+
   toggleMod: (instanceId: string, fileName: string) =>
-    invoke<InstalledMod[]>("toggle_mod", { instanceId, fileName }),
+    isTauriRuntime()
+      ? invoke<InstalledMod[]>("toggle_mod", { instanceId, fileName })
+      : Promise.resolve([]),
   removeMod: (instanceId: string, fileName: string) =>
-    invoke<InstalledMod[]>("remove_mod", { instanceId, fileName }),
+    isTauriRuntime()
+      ? invoke<InstalledMod[]>("remove_mod", { instanceId, fileName })
+      : Promise.resolve([]),
   pickAndImportMods: (instanceId: string) =>
-    invoke<ImportModsDto>("pick_and_import_mods", { instanceId }),
+    isTauriRuntime()
+      ? invoke<ImportModsDto>("pick_and_import_mods", { instanceId })
+      : Promise.resolve({ imported_count: 0, installed_mods: [] }),
   importFromVanillaMods: (instanceId: string) =>
-    invoke<ImportModsDto>("import_from_vanilla_mods", { instanceId }),
+    isTauriRuntime()
+      ? invoke<ImportModsDto>("import_from_vanilla_mods", { instanceId })
+      : Promise.resolve({ imported_count: 0, installed_mods: [] }),
   checkModUpdates: (instanceId: string) =>
-    invoke<Record<string, ModUpdateInfo>>("check_mod_updates", { instanceId }),
+    isTauriRuntime()
+      ? invoke<Record<string, ModUpdateInfo>>("check_mod_updates", { instanceId })
+      : Promise.resolve({}),
 
   launchInstance: (instanceId: string, serverOverride?: string | null) =>
-    invoke<void>("launch_instance", { instanceId, serverOverride: serverOverride ?? null }),
+    isTauriRuntime()
+      ? invoke<void>("launch_instance", {
+          instanceId,
+          serverOverride: serverOverride ?? null,
+        })
+      : Promise.reject(
+          new Error("Запуск игры доступен в десктопной версии Skyline Launcher (.exe).")
+        ),
 
   // Horizon (Rust Minecraft) & Version Downloader
-  fetchHorizonReleases: () => invoke<HorizonBuildInfo[]>("fetch_horizon_releases_cmd"),
+  fetchHorizonReleases: async () => {
+    if (isTauriRuntime()) return invoke<HorizonBuildInfo[]>("fetch_horizon_releases_cmd");
+    return [
+      {
+        id: "horizon-nightly",
+        label: "Horizon Rust 26.3 Nightly",
+        channel: "nightly",
+        mc_version: "26.3",
+        date: "2026-04-01",
+        download_url: null,
+        sha256: null,
+        installed: true,
+        prepared: true,
+        root_path: null,
+      },
+    ];
+  },
+
   downloadHorizonBuild: (channel: string, downloadUrl: string) =>
-    invoke<HorizonBuildInfo[]>("download_horizon_build_cmd", { channel, downloadUrl }),
+    isTauriRuntime()
+      ? invoke<HorizonBuildInfo[]>("download_horizon_build_cmd", { channel, downloadUrl })
+      : Promise.resolve([]),
   downloadJavaVersionFiles: (instanceId: string) =>
-    invoke<void>("download_java_version_files", { instanceId }),
+    isTauriRuntime()
+      ? invoke<void>("download_java_version_files", { instanceId })
+      : Promise.resolve(),
   getHorizonMods: (instanceId: string) =>
     invoke<HorizonModsState>("get_horizon_mods", { instanceId }),
   saveHorizonExtras: (instanceId: string, extras: HorizonExtrasSettings) =>
@@ -202,18 +992,46 @@ export const api = {
 
   // Import / Export Minecraft Builds & PC Discovery
   exportInstancePack: (instanceId: string, includeWorlds = false) =>
-    invoke<ExportPackDto>("export_instance_pack", { instanceId, includeWorlds }),
-  importInstancePack: () => invoke<ImportPackDto>("import_instance_pack"),
-  scanPcMinecraft: () => invoke<DiscoveredMinecraftDto>("scan_pc_minecraft_cmd"),
+    isTauriRuntime()
+      ? invoke<ExportPackDto>("export_instance_pack", { instanceId, includeWorlds })
+      : Promise.resolve({ exported: false, path: null, file_count: 0 }),
+  importInstancePack: () =>
+    isTauriRuntime()
+      ? invoke<ImportPackDto>("import_instance_pack")
+      : Promise.resolve({
+          imported: false,
+          config: getPreviewStore().config,
+          new_instance_name: null,
+        }),
+  scanPcMinecraft: () =>
+    isTauriRuntime()
+      ? invoke<DiscoveredMinecraftDto>("scan_pc_minecraft_cmd")
+      : Promise.resolve({ versions: [], builds: [], scanned_locations: [] }),
   importDiscoveredVersion: (version: DiscoveredVersion) =>
     invoke<LauncherConfig>("import_discovered_version", { version }),
   importDiscoveredBuild: (build: DiscoveredBuild) =>
     invoke<LauncherConfig>("import_discovered_build", { build }),
 
   // Friends (Supabase Cloud Requests) & P2P Co-op without VPN/Hamachi
-  cloudFriendsList: () => invoke<CloudFriendsStateDto>("cloud_friends_list"),
+  cloudFriendsList: async () => {
+    if (isTauriRuntime()) return invoke<CloudFriendsStateDto>("cloud_friends_list");
+    const store = getPreviewStore();
+    const active = store.config.accounts.find(
+      (a) => a.id === store.config.selected_account_id
+    );
+    return {
+      requires_cloud_auth: active?.kind !== "SkylineCloud",
+      cloud_username: active?.kind === "SkylineCloud" ? active.username : null,
+      friends: [],
+      incoming: [],
+      outgoing: [],
+      message: null,
+    };
+  },
   cloudFriendsLookup: (username: string) =>
-    invoke<CloudLookupProfile | null>("cloud_friends_lookup", { username }),
+    isTauriRuntime()
+      ? invoke<CloudLookupProfile | null>("cloud_friends_lookup", { username })
+      : Promise.resolve(null),
   cloudFriendSend: (targetUsername: string, note: string, roomCode?: string | null) =>
     invoke<CloudFriendsStateDto>("cloud_friend_send", {
       targetUsername,

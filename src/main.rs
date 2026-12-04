@@ -12,10 +12,14 @@ mod models;
 mod modpacks;
 mod mods;
 mod server;
+mod skins;
 
 use crate::auth::{
-    fetch_account_skin_from_network, ms_poll_device_login, ms_start_device_login,
-    upload_or_save_minecraft_skin, MsDeviceCodeDto,
+    ms_poll_device_login, ms_start_device_login, upload_or_save_minecraft_skin, MsDeviceCodeDto,
+};
+use crate::skins::{
+    clear_local_skin_file, collect_skin_data_urls, fetch_remote_skin_by_nickname,
+    normalize_skin_variant, skins_dir,
 };
 
 use auth::{
@@ -100,6 +104,7 @@ struct InitialStateDto {
     coop_state: CoopStateDto,
     server_state: LocalServerStatus,
     avatar_data_urls: HashMap<String, String>,
+    skin_data_urls: HashMap<String, String>,
 }
 
 fn build_initial_state_dto(
@@ -127,6 +132,7 @@ fn build_initial_state_dto(
     let coop_state = state.coop.snapshot();
     let server_state = state.server.snapshot();
     let avatar_data_urls = collect_avatar_data_urls(&cfg.accounts);
+    let skin_data_urls = collect_skin_data_urls(&cfg.accounts);
 
     InitialStateDto {
         config: cfg,
@@ -140,6 +146,7 @@ fn build_initial_state_dto(
         coop_state,
         server_state,
         avatar_data_urls,
+        skin_data_urls,
     }
 }
 
@@ -164,11 +171,13 @@ fn encode_image_data_url(path: &std::path::Path) -> Option<String> {
 struct AccountsMutationDto {
     config: LauncherConfig,
     avatar_data_urls: HashMap<String, String>,
+    skin_data_urls: HashMap<String, String>,
 }
 
 fn accounts_mutation_dto(cfg: &LauncherConfig) -> AccountsMutationDto {
     AccountsMutationDto {
         avatar_data_urls: collect_avatar_data_urls(&cfg.accounts),
+        skin_data_urls: collect_skin_data_urls(&cfg.accounts),
         config: cfg.clone(),
     }
 }
@@ -180,6 +189,7 @@ struct ElyLoginDto {
     error: Option<String>,
     config: Option<LauncherConfig>,
     avatar_data_urls: Option<HashMap<String, String>>,
+    skin_data_urls: Option<HashMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -446,6 +456,8 @@ async fn login_ely(
                 .find(|a| a.kind == AccountKind::ElyBy && a.uuid == acc.uuid)
             {
                 acc.avatar_path = prev.avatar_path.clone();
+                acc.skin_path = prev.skin_path.clone();
+                acc.skin_variant = prev.skin_variant.clone();
             }
             cfg.accounts
                 .retain(|a| !(a.kind == AccountKind::ElyBy && a.uuid == acc.uuid));
@@ -458,6 +470,7 @@ async fn login_ely(
                 needs_two_factor: false,
                 error: None,
                 avatar_data_urls: Some(collect_avatar_data_urls(&cfg.accounts)),
+                skin_data_urls: Some(collect_skin_data_urls(&cfg.accounts)),
                 config: Some(cfg.clone()),
             })
         }
@@ -467,6 +480,7 @@ async fn login_ely(
             error: Some(AuthError::TwoFactorRequired.to_string()),
             config: None,
             avatar_data_urls: None,
+            skin_data_urls: None,
         }),
         Err(e) => Ok(ElyLoginDto {
             ok: false,
@@ -474,6 +488,7 @@ async fn login_ely(
             error: Some(e.to_string()),
             config: None,
             avatar_data_urls: None,
+            skin_data_urls: None,
         }),
     }
 }
@@ -570,6 +585,9 @@ async fn delete_account(
         if let Some(ref p) = acc.avatar_path {
             let _ = std::fs::remove_file(p);
         }
+        if let Some(ref sp) = acc.skin_path {
+            let _ = std::fs::remove_file(sp);
+        }
         if acc.kind == AccountKind::ElyBy {
             let client = state.http.clone();
             tokio::spawn(async move {
@@ -624,6 +642,123 @@ async fn pick_account_avatar(
 }
 
 #[tauri::command]
+async fn fetch_skin_by_nickname(
+    state: State<'_, AppState>,
+    account_id: String,
+    nickname: String,
+) -> Result<AccountsMutationDto, String> {
+    let (client, sdir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), skins_dir(&cfg.data_dir), found)
+    };
+
+    let (png_bytes, variant) = fetch_remote_skin_by_nickname(&client, &nickname).await?;
+    upload_or_save_minecraft_skin(&client, &mut acc, png_bytes, &variant, &sdir).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+async fn set_skin_from_data_url(
+    state: State<'_, AppState>,
+    account_id: String,
+    data_url: String,
+    variant: String,
+) -> Result<AccountsMutationDto, String> {
+    use base64::Engine;
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(&data_url);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("Некорректные данные PNG скина: {e}"))?;
+
+    let (client, sdir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), skins_dir(&cfg.data_dir), found)
+    };
+
+    upload_or_save_minecraft_skin(&client, &mut acc, png_bytes, &variant, &sdir).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+fn set_skin_variant(
+    state: State<'_, AppState>,
+    account_id: String,
+    variant: String,
+) -> Result<AccountsMutationDto, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let slot = cfg
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+    slot.skin_variant = Some(normalize_skin_variant(&variant).to_string());
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
+fn clear_account_skin(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<AccountsMutationDto, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let sdir = skins_dir(&cfg.data_dir);
+    let slot = cfg
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+    clear_local_skin_file(&sdir, slot);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
+}
+
+#[tauri::command]
 async fn ms_start_login(state: State<'_, AppState>) -> Result<MsDeviceCodeDto, String> {
     ms_start_device_login(&state.http)
         .await
@@ -642,14 +777,7 @@ async fn ms_poll_login(
     state: State<'_, AppState>,
     device_code: String,
 ) -> Result<MsPollResultDto, String> {
-    let skins_dir = {
-        let cfg = state
-            .config
-            .lock()
-            .map_err(|_| "Ошибка блокировки".to_string())?;
-        cfg.data_dir.join("skins")
-    };
-    let res = ms_poll_device_login(&state.http, &device_code, &skins_dir)
+    let res = ms_poll_device_login(&state.http, &device_code)
         .await
         .map_err(|e| e.to_string())?;
     if res.status == "authorized" {
@@ -724,67 +852,6 @@ async fn pick_and_set_skin(
     upload_or_save_minecraft_skin(&client, &mut acc, png_bytes, &variant, &skins_dir)
         .await
         .map_err(|e| e.to_string())?;
-
-    let mut cfg = state
-        .config
-        .lock()
-        .map_err(|_| "Ошибка блокировки".to_string())?;
-    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
-        *slot = acc;
-    }
-    save_config(&cfg)?;
-    Ok(Some(accounts_mutation_dto(&cfg)))
-}
-
-#[tauri::command]
-fn get_skin_data_url(
-    state: State<'_, AppState>,
-    account_id: String,
-) -> Result<Option<String>, String> {
-    let skin_path = {
-        let cfg = state
-            .config
-            .lock()
-            .map_err(|_| "Ошибка блокировки".to_string())?;
-        cfg.accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .and_then(|a| a.skin_path.clone())
-    };
-    let Some(path) = skin_path else {
-        return Ok(None);
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(None);
-    };
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(Some(format!("data:image/png;base64,{b64}")))
-}
-
-#[tauri::command]
-async fn sync_account_skin(
-    state: State<'_, AppState>,
-    account_id: String,
-) -> Result<Option<AccountsMutationDto>, String> {
-    let (client, skins_dir, mut acc) = {
-        let cfg = state
-            .config
-            .lock()
-            .map_err(|_| "Ошибка блокировки".to_string())?;
-        let found = cfg
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
-        (state.http.clone(), cfg.data_dir.join("skins"), found)
-    };
-
-    let updated = fetch_account_skin_from_network(&client, &mut acc, &skins_dir).await?;
-    if !updated {
-        return Ok(None);
-    }
 
     let mut cfg = state
         .config
@@ -2287,8 +2354,10 @@ fn main() {
             ms_start_login,
             ms_poll_login,
             pick_and_set_skin,
-            get_skin_data_url,
-            sync_account_skin,
+            fetch_skin_by_nickname,
+            set_skin_from_data_url,
+            set_skin_variant,
+            clear_account_skin,
             fetch_versions,
             fetch_loaders,
             create_instance,

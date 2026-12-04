@@ -832,6 +832,17 @@ pub async fn build_java_launch_plan(
         }
     }
 
+    // Apply local player skin pack for Java Edition (or clean up stale pack if no local skin is set)
+    crate::skins::prepare_skin_for_launch(
+        &client,
+        &data_dir,
+        &inst_dir,
+        &account,
+        false,
+        Some(&tx),
+    )
+    .await;
+
     Ok(PreparedJavaLaunch {
         java_exe,
         inst_dir,

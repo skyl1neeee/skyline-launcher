@@ -392,7 +392,7 @@ pub async fn ensure_authlib_injector(
     Ok((jar_path, prefetched_b64))
 }
 
-const MS_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
+const MS_CLIENT_ID: &str = "00000000402b5328";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsDeviceCodeDto {
@@ -460,20 +460,9 @@ struct McLoginResp {
 }
 
 #[derive(Debug, Deserialize)]
-struct McSkinResp {
-    url: String,
-    #[serde(default)]
-    variant: String,
-    #[serde(default)]
-    state: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct McProfileResp {
     id: String,
     name: String,
-    #[serde(default)]
-    skins: Vec<McSkinResp>,
 }
 
 /// Starts Microsoft OAuth 2.0 Device Code Flow for Minecraft (Mojang) login.
@@ -511,7 +500,6 @@ pub async fn ms_start_device_login(client: &reqwest::Client) -> Result<MsDeviceC
 pub async fn ms_poll_device_login(
     client: &reqwest::Client,
     device_code: &str,
-    skins_dir: &std::path::Path,
 ) -> Result<MsPollDto, String> {
     let resp = client
         .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
@@ -644,39 +632,8 @@ pub async fn ms_poll_device_login(
         .await
         .map_err(|e| format!("Некорректный профиль Minecraft: {e}"))?;
 
-    let acc_id = Uuid::new_v4().to_string();
-    let mut skin_path: Option<String> = None;
-    let mut skin_variant: Option<String> = None;
-
-    if let Some(active_skin) = prof
-        .skins
-        .iter()
-        .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
-        .or_else(|| prof.skins.first())
-    {
-        if let Ok(resp) = client.get(&active_skin.url).send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if std::fs::create_dir_all(skins_dir).is_ok() {
-                        let dest = skins_dir.join(format!("{acc_id}.png"));
-                        if std::fs::write(&dest, &bytes).is_ok() {
-                            skin_path = Some(dest.to_string_lossy().to_string());
-                            skin_variant = Some(
-                                if active_skin.variant.eq_ignore_ascii_case("SLIM") {
-                                    "slim".to_string()
-                                } else {
-                                    "classic".to_string()
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let account = Account {
-        id: acc_id,
+        id: Uuid::new_v4().to_string(),
         kind: AccountKind::Microsoft,
         username: prof.name,
         uuid: prof.id.replace('-', "").to_lowercase(),
@@ -685,8 +642,8 @@ pub async fn ms_poll_device_login(
         client_token: ms_tok.refresh_token,
         avatar_path: None,
         avatar_url: None,
-        skin_path,
-        skin_variant,
+        skin_path: None,
+        skin_variant: None,
         remote_user_id: None,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -707,11 +664,8 @@ pub async fn upload_or_save_minecraft_skin(
     variant: &str,
     skins_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let norm_variant = if variant.eq_ignore_ascii_case("slim") {
-        "slim"
-    } else {
-        "classic"
-    };
+    crate::skins::validate_skin_png(&png_bytes)?;
+    let norm_variant = crate::skins::normalize_skin_variant(variant);
 
     std::fs::create_dir_all(skins_dir).map_err(|e| e.to_string())?;
     let dest = skins_dir.join(format!("{}.png", account.id));
@@ -748,91 +702,6 @@ pub async fn upload_or_save_minecraft_skin(
     account.skin_path = Some(dest.to_string_lossy().to_string());
     account.skin_variant = Some(norm_variant.to_string());
     Ok(())
-}
-
-/// Fetches the current skin PNG from Ely.by or Mojang/Microsoft for an existing account
-/// and saves it to `<skins_dir>/<account_id>.png`.
-pub async fn fetch_account_skin_from_network(
-    client: &reqwest::Client,
-    account: &mut Account,
-    skins_dir: &std::path::Path,
-) -> Result<bool, String> {
-    let skin_url: Option<String> = match account.kind {
-        AccountKind::ElyBy => Some(format!(
-            "https://skinsystem.ely.by/skins/{}.png",
-            account.username
-        )),
-        AccountKind::Microsoft => {
-            if let Some(token) = account.access_token.as_deref() {
-                if let Ok(resp) = client
-                    .get("https://api.minecraftservices.com/minecraft/profile")
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(prof) = resp.json::<McProfileResp>().await {
-                            if let Some(s) = prof
-                                .skins
-                                .iter()
-                                .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
-                                .or_else(|| prof.skins.first())
-                            {
-                                account.skin_variant = Some(
-                                    if s.variant.eq_ignore_ascii_case("SLIM") {
-                                        "slim".to_string()
-                                    } else {
-                                        "classic".to_string()
-                                    },
-                                );
-                                Some(s.url.clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    let Some(url) = skin_url else {
-        return Ok(false);
-    };
-
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось скачать скин: {e}"))?;
-    if !resp.status().is_success() {
-        return Ok(false);
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Ошибка чтения скина: {e}"))?;
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-
-    std::fs::create_dir_all(skins_dir).map_err(|e| e.to_string())?;
-    let dest = skins_dir.join(format!("{}.png", account.id));
-    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
-    account.skin_path = Some(dest.to_string_lossy().to_string());
-    if account.skin_variant.is_none() {
-        account.skin_variant = Some("classic".to_string());
-    }
-    Ok(true)
 }
 
 #[cfg(test)]

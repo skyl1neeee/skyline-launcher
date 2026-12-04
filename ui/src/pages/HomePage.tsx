@@ -15,6 +15,9 @@ import {
   Camera,
   RefreshCw,
   Download,
+  Shirt,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -30,12 +33,14 @@ import type {
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
 import { PixelAvatar } from "../components/PixelAvatar";
+import { wrapDeckIndex } from "../utils/skinPresets";
 
 interface HomePageProps {
   activeInstance: Instance | null;
   instances: Instance[];
   activeAccount: Account | null;
   avatarSrc?: string | null;
+  skinSrc?: string | null;
   installedMods: InstalledMod[];
   javaInstallations: JavaInstallation[];
   isLaunching: boolean;
@@ -63,6 +68,7 @@ export function HomePage({
   instances,
   activeAccount,
   avatarSrc = null,
+  skinSrc = null,
   installedMods,
   javaInstallations,
   isLaunching,
@@ -563,6 +569,7 @@ export function HomePage({
                 justifyContent: "space-between",
                 alignItems: "center",
                 marginBottom: 12,
+                gap: 8,
               }}
             >
               <span
@@ -572,6 +579,17 @@ export function HomePage({
                 АКТИВНЫЙ ПРОФИЛЬ
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {activeAccount && (
+                  <button
+                    className="studio-btn"
+                    style={{ padding: "4px 9px", fontSize: 11.5 }}
+                    onClick={() => onNavigate("accounts")}
+                    title="Открыть студию скинов"
+                  >
+                    <Shirt size={12} color="#FF4D79" />
+                    Скин
+                  </button>
+                )}
                 {activeAccount && onPickAvatar && (
                   <button
                     className="studio-btn"
@@ -583,13 +601,6 @@ export function HomePage({
                     Фото
                   </button>
                 )}
-                <button
-                  className="studio-btn"
-                  style={{ padding: "4px 10px", fontSize: 11.5 }}
-                  onClick={() => onNavigate("accounts")}
-                >
-                  Сменить
-                </button>
               </div>
             </div>
 
@@ -598,17 +609,33 @@ export function HomePage({
                 <PixelAvatar
                   username={activeAccount.username}
                   kind={activeAccount.kind}
-                  size={54}
+                  size={56}
                   avatarSrc={avatarSrc}
+                  skinSrc={skinSrc}
                 />
-                <div style={{ minWidth: 0 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <div
                     className="font-display"
-                    style={{ fontSize: 16, fontWeight: 700, color: "#F8FAFC" }}
+                    style={{
+                      fontSize: 16,
+                      fontWeight: 700,
+                      color: "#F8FAFC",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
                   >
                     {activeAccount.username}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginTop: 5,
+                      flexWrap: "wrap",
+                    }}
+                  >
                     <span
                       className="font-mono"
                       style={{
@@ -616,24 +643,48 @@ export function HomePage({
                         padding: "2px 8px",
                         borderRadius: 999,
                         background:
-                          activeAccount.kind === "SkylineCloud"
+                          activeAccount.kind === "Microsoft"
+                            ? "rgba(34, 197, 94, 0.16)"
+                            : activeAccount.kind === "SkylineCloud"
                             ? "rgba(var(--accent-rgb), 0.16)"
                             : activeAccount.kind === "ElyBy"
                             ? "var(--cobalt-soft)"
                             : "var(--amber-soft)",
                         color:
-                          activeAccount.kind === "SkylineCloud"
-                            ? "#A3FF12"
+                          activeAccount.kind === "Microsoft"
+                            ? "#4ADE80"
+                            : activeAccount.kind === "SkylineCloud"
+                            ? "var(--accent)"
                             : activeAccount.kind === "ElyBy"
                             ? "#38BDF8"
                             : "#FBBF24",
                       }}
                     >
-                      {activeAccount.kind === "SkylineCloud"
-                        ? "Skyline Cloud • БД"
+                      {activeAccount.kind === "Microsoft"
+                        ? "Mojang / Microsoft"
+                        : activeAccount.kind === "SkylineCloud"
+                        ? "Skyline Cloud"
                         : activeAccount.kind === "ElyBy"
-                        ? "Ely.by • Скины"
-                        : "Оффлайн-режим"}
+                        ? "Ely.by"
+                        : "Оффлайн"}
+                    </span>
+                    <span
+                      className="font-mono"
+                      style={{
+                        fontSize: 10,
+                        padding: "2px 7px",
+                        borderRadius: 999,
+                        background: skinSrc
+                          ? "rgba(255, 77, 121, 0.14)"
+                          : "rgba(255, 255, 255, 0.06)",
+                        color: skinSrc ? "#FDA4AF" : "var(--text-muted)",
+                      }}
+                    >
+                      {skinSrc
+                        ? `Скин · ${
+                            activeAccount.skin_variant === "slim" ? "Slim" : "Classic"
+                          }`
+                        : "Без скина"}
                     </span>
                   </div>
                 </div>
@@ -645,7 +696,7 @@ export function HomePage({
             )}
           </SpotlightCard>
 
-          {/* Quick Builds Switcher */}
+          {/* Quick Builds Switcher with Paging Controls */}
           <SpotlightCard
             style={{
               padding: 18,
@@ -663,6 +714,7 @@ export function HomePage({
                   justifyContent: "space-between",
                   alignItems: "center",
                   marginBottom: 12,
+                  gap: 6,
                 }}
               >
                 <span
@@ -671,7 +723,47 @@ export function HomePage({
                 >
                   БЫСТРЫЙ ВЫБОР СБОРОК
                 </span>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  {instances.length > 1 && (
+                    <div style={{ display: "inline-flex", gap: 4 }}>
+                      <button
+                        type="button"
+                        aria-label="Предыдущая сборка"
+                        className="studio-btn"
+                        style={{ padding: "4px 6px", borderRadius: 999 }}
+                        onClick={() => {
+                          const cur = instances.findIndex(
+                            (i) => i.id === activeInstance?.id
+                          );
+                          const prevIdx = wrapDeckIndex(
+                            (cur >= 0 ? cur : 0) - 1,
+                            instances.length
+                          );
+                          onSelectInstance(instances[prevIdx].id);
+                        }}
+                      >
+                        <ChevronLeft size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Следующая сборка"
+                        className="studio-btn"
+                        style={{ padding: "4px 6px", borderRadius: 999 }}
+                        onClick={() => {
+                          const cur = instances.findIndex(
+                            (i) => i.id === activeInstance?.id
+                          );
+                          const nextIdx = wrapDeckIndex(
+                            (cur >= 0 ? cur : 0) + 1,
+                            instances.length
+                          );
+                          onSelectInstance(instances[nextIdx].id);
+                        }}
+                      >
+                        <ChevronRight size={13} />
+                      </button>
+                    </div>
+                  )}
                   {onImportPack && (
                     <button
                       className="studio-btn"
@@ -746,24 +838,62 @@ export function HomePage({
               </div>
             </div>
 
-            <button
-              onClick={() => onNavigate("profiles")}
+            <div
               style={{
                 marginTop: 12,
-                background: "none",
-                border: "none",
-                color: "var(--accent)",
-                fontSize: 12.5,
-                fontWeight: 600,
-                display: "inline-flex",
+                display: "flex",
                 alignItems: "center",
-                gap: 6,
-                padding: 0,
+                justifyContent: "space-between",
+                gap: 8,
               }}
             >
-              Все сборки ({instances.length})
-              <ArrowRight size={13} />
-            </button>
+              <button
+                onClick={() => onNavigate("profiles")}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "var(--accent)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: 0,
+                  cursor: "pointer",
+                }}
+              >
+                Все сборки ({instances.length})
+                <ArrowRight size={13} />
+              </button>
+
+              {instances.length > 1 && (
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  {instances.slice(0, 6).map((inst) => {
+                    const active = activeInstance?.id === inst.id;
+                    return (
+                      <button
+                        key={inst.id}
+                        type="button"
+                        aria-label={`Выбрать сборку ${inst.name}`}
+                        onClick={() => onSelectInstance(inst.id)}
+                        style={{
+                          width: active ? 16 : 6,
+                          height: 6,
+                          borderRadius: 999,
+                          border: "none",
+                          padding: 0,
+                          cursor: "pointer",
+                          background: active
+                            ? "var(--accent)"
+                            : "rgba(255,255,255,0.22)",
+                          transition: "all 0.22s ease",
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </SpotlightCard>
         </div>
       </div>
