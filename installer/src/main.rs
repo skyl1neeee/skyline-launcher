@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 static PAYLOAD_ZIP: &[u8] = include_bytes!("../../dist/payload.zip");
 
-const APP_VERSION: &str = "0.3.3";
+const APP_VERSION: &str = "0.3.4";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IDC_PATH_EDIT: isize = 101;
@@ -268,6 +268,8 @@ fn write_uninstaller_and_register(
     let mut script = String::new();
     script.push_str("$WshShell = New-Object -ComObject WScript.Shell\r\n");
     script.push_str(&format!("$Exe = '{}'\r\n", ps_sq(exe_path)));
+    let uninst_exe = install_dir.join("skyline-uninstall.exe");
+    script.push_str(&format!("$UninstExe = '{}'\r\n", ps_sq(&uninst_exe)));
     script.push_str(&format!("$WorkDir = '{}'\r\n", ps_sq(install_dir)));
 
     if opts.create_desktop_shortcut {
@@ -291,7 +293,15 @@ fn write_uninstaller_and_register(
              $Sm.TargetPath = $Exe\r\n\
              $Sm.WorkingDirectory = $WorkDir\r\n\
              $Sm.IconLocation = \"$Exe,0\"\r\n\
-             $Sm.Save()\r\n",
+             $Sm.Save()\r\n\
+             if (Test-Path $UninstExe) {\r\n\
+               $Su = $WshShell.CreateShortcut((Join-Path $MenuDir 'Удалить Skyline Launcher.lnk'))\r\n\
+               $Su.TargetPath = $UninstExe\r\n\
+               $Su.WorkingDirectory = $WorkDir\r\n\
+               $Su.IconLocation = \"$UninstExe,0\"\r\n\
+               $Su.Description = 'Удалить Skyline Launcher'\r\n\
+               $Su.Save()\r\n\
+             }\r\n",
         );
     }
 
@@ -303,7 +313,12 @@ fn write_uninstaller_and_register(
          Set-ItemProperty -Path $Reg -Name 'Publisher' -Value 'Skyline Launcher'\r\n\
          Set-ItemProperty -Path $Reg -Name 'InstallLocation' -Value $WorkDir\r\n\
          Set-ItemProperty -Path $Reg -Name 'DisplayIcon' -Value \"$Exe,0\"\r\n\
-         Set-ItemProperty -Path $Reg -Name 'UninstallString' -Value 'cmd.exe /c \"\"'{}\\uninstall.cmd'\"\"'\r\n\
+         if (Test-Path $UninstExe) {{\r\n\
+           Set-ItemProperty -Path $Reg -Name 'UninstallString' -Value \"`\"$UninstExe`\"\"\r\n\
+           Set-ItemProperty -Path $Reg -Name 'QuietUninstallString' -Value \"`\"$UninstExe`\" --silent\"\r\n\
+         }} else {{\r\n\
+           Set-ItemProperty -Path $Reg -Name 'UninstallString' -Value 'cmd.exe /c \"\"'{}\\uninstall.cmd'\"\"'\r\n\
+         }}\r\n\
          Set-ItemProperty -Path $Reg -Name 'NoModify' -Type DWord -Value 1\r\n\
          Set-ItemProperty -Path $Reg -Name 'NoRepair' -Type DWord -Value 1\r\n",
         ps_sq(install_dir)
