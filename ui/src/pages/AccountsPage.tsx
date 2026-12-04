@@ -90,6 +90,7 @@ export function AccountsPage({
   const [msBusy, setMsBusy] = useState(false);
   const [msError, setMsError] = useState<string | null>(null);
   const [showAddAccount, setShowAddAccount] = useState<boolean>(accounts.length === 0);
+  const [authProvider, setAuthProvider] = useState<"cloud" | "microsoft" | "ely" | "offline">("cloud");
   const [skinHeads, setSkinHeads] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -480,7 +481,69 @@ export function AccountsPage({
             </div>
           )}
 
+          {/* Minimalist Provider Carousel / Tabs */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="studio-btn"
+              style={{ padding: "8px 10px", fontSize: 12 }}
+              onClick={() => {
+                const order: Array<"cloud" | "microsoft" | "ely" | "offline"> = ["cloud", "microsoft", "ely", "offline"];
+                const idx = order.indexOf(authProvider);
+                setAuthProvider(order[(idx + order.length - 1) % order.length]);
+              }}
+              title="Предыдущий способ"
+            >
+              ‹
+            </button>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, flex: 1 }}>
+              {([
+                { id: "cloud", label: "Skyline Cloud", sub: "Облако", color: "#A3FF12" },
+                { id: "microsoft", label: "Mojang", sub: "Лицензия", color: "#22C55E" },
+                { id: "ely", label: "Ely.by", sub: "Скины", color: "#38BDF8" },
+                { id: "offline", label: "Оффлайн", sub: "Локально", color: "#FBBF24" },
+              ] as const).map((p) => {
+                const active = authProvider === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setAuthProvider(p.id)}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      textAlign: "left",
+                      cursor: "pointer",
+                      border: active ? `1px solid ${p.color}` : "1px solid rgba(255,255,255,0.08)",
+                      background: active ? "rgba(255,255,255,0.07)" : "rgba(14,18,28,0.45)",
+                      transition: "all 0.15s ease",
+                    }}
+                  >
+                    <div style={{ fontSize: 13, fontWeight: 600, color: active ? p.color : "var(--text-primary)" }}>
+                      {p.label}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>{p.sub}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="studio-btn"
+              style={{ padding: "8px 10px", fontSize: 12 }}
+              onClick={() => {
+                const order: Array<"cloud" | "microsoft" | "ely" | "offline"> = ["cloud", "microsoft", "ely", "offline"];
+                const idx = order.indexOf(authProvider);
+                setAuthProvider(order[(idx + 1) % order.length]);
+              }}
+              title="Следующий способ"
+            >
+              ›
+            </button>
+          </div>
+
       {/* Primary Cloud Auth Card (Supabase Remote DB) */}
+      {authProvider === "cloud" && (
       <SpotlightCard
         style={{
           padding: 20,
@@ -682,10 +745,10 @@ export function AccountsPage({
           </div>
         </form>
       </SpotlightCard>
+      )}
 
-      {/* Secondary Auth Forms: Offline & Ely.by */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-        {/* Create Offline Account */}
+      {/* Create Offline Account */}
+      {authProvider === "offline" && (
         <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
           <form onSubmit={handleCreateOffline} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -738,8 +801,10 @@ export function AccountsPage({
             </MagneticButton>
           </form>
         </SpotlightCard>
+      )}
 
         {/* Login via Ely.by */}
+      {authProvider === "ely" && (
         <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
           <form onSubmit={handleElySubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -844,8 +909,10 @@ export function AccountsPage({
             </MagneticButton>
           </form>
         </SpotlightCard>
+      )}
 
         {/* Login via Official Mojang / Microsoft */}
+      {authProvider === "microsoft" && (
         <SpotlightCard style={{ padding: 20, borderRadius: 20 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
@@ -976,7 +1043,7 @@ export function AccountsPage({
             )}
           </div>
         </SpotlightCard>
-      </div>
+      )}
 
         </>
       )}
