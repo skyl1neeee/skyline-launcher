@@ -222,6 +222,34 @@ pub fn read_mc_version_from_horizon_root(root: &Path) -> String {
     "26.3".to_string()
 }
 
+pub fn horizon_supports_wasm_v2(horizon_root: &Path) -> bool {
+    horizon_root.join("horizon-wasm-std.wasm").is_file()
+}
+
+pub fn check_prepared_resources_valid(horizon_root: &Path, mc_version: &str) -> bool {
+    if !has_prepared_resources(horizon_root, mc_version) {
+        return false;
+    }
+    // Only modern Horizon builds (Nightly / WASM v2) support `--check` on horizon-prepare.exe
+    if horizon_supports_wasm_v2(horizon_root) {
+        let prepare_exe = horizon_root.join("horizon-prepare.exe");
+        if prepare_exe.is_file() {
+            let mut cmd = std::process::Command::new(&prepare_exe);
+            cmd.current_dir(horizon_root)
+                .arg("--check")
+                .arg("--root")
+                .arg(horizon_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            return cmd.status().is_ok_and(|s| s.success());
+        }
+    }
+    true
+}
+
 fn has_prepared_resources(root: &Path, mc_version: &str) -> bool {
     root.join(".local")
         .join("horizon-client")
@@ -508,7 +536,12 @@ pub async fn prepare_horizon_resources_if_needed(
     mc_version: &str,
     tx: Option<&Sender<LaunchProgress>>,
 ) -> Result<(), String> {
-    if has_prepared_resources(horizon_root, mc_version) {
+    let root_chk = horizon_root.to_path_buf();
+    let ver_chk = mc_version.to_string();
+    let valid = tokio::task::spawn_blocking(move || check_prepared_resources_valid(&root_chk, &ver_chk))
+        .await
+        .unwrap_or(false);
+    if valid {
         return Ok(());
     }
 
@@ -924,7 +957,7 @@ pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
         }
     }
 
-    // 2. Installed Horizon shaderpacks, resourcepacks & datapacks
+    // 2. Installed Horizon shaderpacks, resourcepacks & datapacks (active and .disabled)
     let extra_folders: [(&str, &str, &str); 3] = [
         ("shaderpacks", "Shader", "Шейдер Horizon"),
         ("resourcepacks", "ResourcePack", "Ресурс-пак"),
@@ -942,17 +975,23 @@ pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
             }
             let file_name = entry.file_name().to_string_lossy().to_string();
             let lower = file_name.to_lowercase();
-            if folder == "resourcepacks" && lower == "skyline-skin.zip" {
+            let enabled = !lower.ends_with(".disabled");
+            let active_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+            let active_lower = active_name.to_lowercase();
+
+            if folder == "resourcepacks"
+                && (active_lower == "skyline-skin.zip" || active_lower == "skyline-branding.zip")
+            {
                 continue;
             }
-            if !(lower.ends_with(".hshader") || lower.ends_with(".zip")) {
+            if !(active_lower.ends_with(".hshader") || active_lower.ends_with(".zip")) {
                 continue;
             }
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let stem = path
+            let stem = Path::new(active_name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&file_name)
+                .unwrap_or(active_name)
                 .to_string();
             let id = format!("{folder}:{stem}");
             list.push(HorizonModItem {
@@ -962,7 +1001,7 @@ pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
                 version: "26.3".to_string(),
                 description: default_desc.to_string(),
                 kind: kind.to_string(),
-                enabled: true,
+                enabled,
                 size_bytes,
                 folder: folder.to_string(),
                 icon_data_url: None,
@@ -1056,7 +1095,73 @@ fn parse_hmod_zip_manifest(
     Some((id, name, version, desc, kind, icon))
 }
 
+fn update_picked_shader_pack(inst_dir: &Path, value: Option<&str>) {
+    let path = inst_dir.join("horizon-graphics.txt");
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    let new_line = format!("pickedShaderPack:{}", value.unwrap_or(""));
+    for line in txt.lines() {
+        if line.trim_start().starts_with("pickedShaderPack:") {
+            lines.push(new_line.clone());
+            found = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        lines.push(new_line);
+    }
+    let mut out = lines.join("\n");
+    if txt.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = std::fs::write(&path, out);
+}
+
 pub fn toggle_horizon_hmod(inst_dir: &Path, mod_id: &str, enabled: bool) -> Result<(), String> {
+    for prefix in ["shaderpacks:", "resourcepacks:", "datapacks:"] {
+        if let Some(stem) = mod_id.strip_prefix(prefix) {
+            let folder = prefix.trim_end_matches(':');
+            let dir = inst_dir.join(folder);
+            let rd = std::fs::read_dir(&dir)
+                .map_err(|e| format!("Не удалось открыть папку {folder}: {e}"))?;
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let active_name = fname.strip_suffix(".disabled").unwrap_or(&fname);
+                let cur_stem = Path::new(active_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(active_name);
+                if cur_stem == stem {
+                    let target = if enabled {
+                        dir.join(active_name)
+                    } else {
+                        dir.join(format!("{active_name}.disabled"))
+                    };
+                    if path != target {
+                        std::fs::rename(&path, &target)
+                            .map_err(|e| format!("Не удалось переключить пакет {active_name}: {e}"))?;
+                    }
+                    if folder == "shaderpacks" {
+                        update_picked_shader_pack(
+                            inst_dir,
+                            if enabled { Some(active_name) } else { None },
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            return Err(format!("Файл дополнения «{stem}» в папке {folder} не найден."));
+        }
+    }
+
     let mut map = load_enabled_hmods_map(inst_dir);
     map.insert(mod_id.to_string(), enabled);
     save_enabled_hmods_map(inst_dir, &map)
@@ -1087,11 +1192,18 @@ pub fn import_horizon_hmod_files(inst_dir: &Path, files: &[PathBuf]) -> Result<u
 }
 
 pub fn remove_horizon_hmod(inst_dir: &Path, file_name: &str, mod_id: &str) -> Result<(), String> {
+    let active_name = file_name.strip_suffix(".disabled").unwrap_or(file_name);
+    let disabled_name = format!("{active_name}.disabled");
     for folder in ["horizon-mods", "shaderpacks", "resourcepacks", "datapacks"] {
-        let candidate = inst_dir.join(folder).join(file_name);
-        if candidate.is_file() {
-            std::fs::remove_file(&candidate).map_err(|e| e.to_string())?;
+        for cand_name in [file_name, active_name, &disabled_name] {
+            let candidate = inst_dir.join(folder).join(cand_name);
+            if candidate.is_file() {
+                std::fs::remove_file(&candidate).map_err(|e| e.to_string())?;
+            }
         }
+    }
+    if mod_id.starts_with("shaderpacks:") {
+        update_picked_shader_pack(inst_dir, None);
     }
     let mut map = load_enabled_hmods_map(inst_dir);
     map.remove(mod_id);
@@ -1501,7 +1613,7 @@ mod win_wakeup {
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn InvalidateRect(hwnd: Hwnd, lp_rect: *const c_void, b_erase: Bool) -> Bool;
+        fn IsHungAppWindow(hwnd: Hwnd) -> Bool;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
     }
 
@@ -1514,27 +1626,42 @@ mod win_wakeup {
             let state = &*(lparam as *const EnumState);
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == state.target_pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            if pid == state.target_pid
+                && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && IsHungAppWindow(hwnd) == 0
+            {
+                // Send only non-invalidating WM_NULL to wake winit's MsgWaitForMultipleObjects
+                // without triggering WM_PAINT / Vulkan swapchain rebuilds.
                 let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
             }
             1
         }
     }
 
-    /// Periodically nudges Horizon's visible window message loop with WM_NULL + non-erasing
-    /// InvalidateRect so winit does not remain asleep after background world create/save work.
+    /// Gently nudges Horizon's visible window message loop with WM_NULL once rendering
+    /// and world resources are fully ready, preventing world-create/exit stalls without
+    /// interfering with startup Vulkan initialization.
     pub fn spawn_horizon_redraw_watchdog(
         pid: u32,
         stop: Arc<AtomicBool>,
+        ready: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let state = EnumState { target_pid: pid };
             let ptr = (&state as *const EnumState) as isize;
+            let mut ready_since: Option<std::time::Instant> = None;
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(350));
                 if stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if !ready.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let since = *ready_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed().as_millis() < 2000 {
+                    continue;
                 }
                 unsafe {
                     let _ = EnumWindows(enum_proc, ptr);
@@ -1583,6 +1710,32 @@ fn build_horizon_client_args(res_path: &Path, instance: &Instance, account: &Acc
     args
 }
 
+fn emit_horizon_stage(t: &Sender<LaunchProgress>, line: &str, ready: &AtomicBool) {
+    let lower = line.to_lowercase();
+    if lower.contains("wasm mods loaded") {
+        let _ = t.send(LaunchProgress::Stage(
+            "Загрузка WASM-модов Horizon...".to_string(),
+        ));
+    } else if lower.contains("load pack tables")
+        || lower.contains("load items")
+        || lower.contains("waiting for world resources")
+    {
+        let _ = t.send(LaunchProgress::Stage(
+            "Загрузка игровых ресурсов Horizon...".to_string(),
+        ));
+    } else if lower.contains("horizon renderer:") {
+        let _ = t.send(LaunchProgress::Stage(
+            "Инициализация Vulkan / GPU рендера...".to_string(),
+        ));
+    } else if lower.contains("world renderer ready")
+        || lower.contains("first frame")
+        || lower.contains("world resources joined")
+    {
+        ready.store(true, Ordering::Relaxed);
+        let _ = t.send(LaunchProgress::Stage("Horizon Rust запущен!".to_string()));
+    }
+}
+
 pub async fn launch_horizon_instance(
     client: &Client,
     data_dir: PathBuf,
@@ -1595,7 +1748,7 @@ pub async fn launch_horizon_instance(
     };
 
     let channel = instance.horizon_channel.as_deref().unwrap_or("local");
-    let horizon_root = match resolve_horizon_root(&data_dir, Some(channel)) {
+    let mut horizon_root = match resolve_horizon_root(&data_dir, Some(channel)) {
         Some(r) => r,
         None => {
             if channel == "nightly" || channel == "v0.2.97" {
@@ -1612,11 +1765,6 @@ pub async fn launch_horizon_instance(
             }
         }
     };
-
-    let client_exe = horizon_root.join("horizon-client.exe");
-    if !client_exe.is_file() {
-        return Err(format!("Не найден исполняемый файл {}", client_exe.display()));
-    }
 
     let inst_dir = instance_dir(&data_dir, &instance);
     tokio::fs::create_dir_all(&inst_dir)
@@ -1636,23 +1784,71 @@ pub async fn launch_horizon_instance(
     }
     ensure_horizon_graphics_responsive(&inst_dir);
 
-    // Find prepared resources folder
+    let extras = load_horizon_extras(&inst_dir);
+    let existing_hmods = scan_horizon_hmods(&inst_dir);
+    let wants_wasm_v2 = extras.zoom
+        || extras.fps
+        || extras.keystrokes
+        || existing_hmods
+            .iter()
+            .any(|m| m.folder == "horizon-mods" && m.enabled && m.kind == "WASM");
+
+    if !horizon_supports_wasm_v2(&horizon_root) && wants_wasm_v2 {
+        if let Some(nightly_root) = resolve_horizon_root(&data_dir, Some("nightly")) {
+            if horizon_supports_wasm_v2(&nightly_root) {
+                horizon_root = nightly_root;
+                send(LaunchProgress::Log(
+                    "[Horizon] Используется установленный Horizon Nightly для совместимости с WASM-модами (Zoom / FPS / .hmod)."
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    let supports_wasm_v2 = horizon_supports_wasm_v2(&horizon_root);
+    if !supports_wasm_v2 {
+        let mut hmap = load_enabled_hmods_map(&inst_dir);
+        let mut adjusted = false;
+        for m in &existing_hmods {
+            if m.folder == "horizon-mods" && m.kind == "WASM" && *hmap.get(&m.id).unwrap_or(&false)
+            {
+                hmap.insert(m.id.clone(), false);
+                adjusted = true;
+            }
+        }
+        if adjusted {
+            let _ = save_enabled_hmods_map(&inst_dir, &hmap);
+            send(LaunchProgress::Log(
+                "[Horizon] Встроенная сборка v0.2.97 не поддерживает WASM v2 .hmod — они временно отключены во избежание зависания; работают встроенные Extras."
+                    .to_string(),
+            ));
+        }
+    }
+
+    let client_exe = horizon_root.join("horizon-client.exe");
+    if !client_exe.is_file() {
+        return Err(format!("Не найден исполняемый файл {}", client_exe.display()));
+    }
+
+    // Verify own prepared resources cleanly so mismatched or partial builds re-run horizon-prepare
     let mc_ver = &instance.mc_version;
     let res_path = {
         let own = horizon_root
             .join(".local")
             .join("horizon-client")
             .join(mc_ver);
-        if own.join("horizon-resources.json").is_file() || own.join("registries.json").is_file() {
-            Some(own)
-        } else {
-            find_any_prepared_resources(&data_dir, mc_ver)
-        }
-    };
+        let has_prep_tool = horizon_root.join("horizon-prepare.exe").is_file();
+        let own_chk = horizon_root.clone();
+        let ver_chk = mc_ver.clone();
+        let own_valid = tokio::task::spawn_blocking(move || {
+            check_prepared_resources_valid(&own_chk, &ver_chk)
+        })
+        .await
+        .unwrap_or(false);
 
-    let res_path = match res_path {
-        Some(p) => p,
-        None => {
+        if own_valid {
+            own
+        } else if has_prep_tool {
             prepare_horizon_resources_if_needed(
                 client,
                 &data_dir,
@@ -1661,16 +1857,18 @@ pub async fn launch_horizon_instance(
                 Some(&tx),
             )
             .await?;
-            horizon_root
-                .join(".local")
-                .join("horizon-client")
-                .join(mc_ver)
+            own
+        } else if let Some(other) = find_any_prepared_resources(&data_dir, mc_ver) {
+            other
+        } else {
+            return Err("Не найдены подготовленные ресурсы Horizon.".to_string());
         }
     };
 
-    // Ensure migrated WASM mods (zoom, fps_overlay, keystrokes) are installed & enabled per horizon-extras
-    let extras = load_horizon_extras(&inst_dir);
-    sync_migrated_horizon_mods(client, &inst_dir, &extras, Some(&tx)).await;
+    if supports_wasm_v2 {
+        // Ensure migrated WASM mods (zoom, fps_overlay, keystrokes) are installed & enabled per horizon-extras
+        sync_migrated_horizon_mods(client, &inst_dir, &extras, Some(&tx)).await;
+    }
 
     // Write player name & apply custom/remote skin into Horizon's prepared player textures + pack
     crate::skins::prepare_skin_for_launch(
@@ -1684,6 +1882,21 @@ pub async fn launch_horizon_instance(
         Some(&tx),
     )
     .await;
+
+    if let Err(err) = crate::splash::apply_skyline_splash_to_instance(
+        &inst_dir,
+        mc_ver,
+        true,
+        Some(&res_path),
+    ) {
+        send(LaunchProgress::Log(format!(
+            "[Оформление] Предупреждение: не удалось применить заставку Skyline: {err}"
+        )));
+    } else {
+        send(LaunchProgress::Log(
+            "[Оформление] Применена кастомная заставка загрузки Skyline Launcher.".to_string(),
+        ));
+    }
 
     send(LaunchProgress::Stage(
         "Запуск Horizon (Minecraft на Rust)...".to_string(),
@@ -1718,10 +1931,12 @@ pub async fn launch_horizon_instance(
                 .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
             let _ = tx_clone.send(LaunchProgress::Started);
             let watchdog_stop = Arc::new(AtomicBool::new(false));
+            let watchdog_ready = Arc::new(AtomicBool::new(false));
             #[cfg(target_os = "windows")]
             let watchdog_h = Some(win_wakeup::spawn_horizon_redraw_watchdog(
                 child.id(),
                 watchdog_stop.clone(),
+                watchdog_ready.clone(),
             ));
             #[cfg(not(target_os = "windows"))]
             let watchdog_h: Option<std::thread::JoinHandle<()>> = None;
@@ -1730,8 +1945,10 @@ pub async fn launch_horizon_instance(
             let out_h = child.stdout.take().map(|out| {
                 let t = tx_clone.clone();
                 let rec = recent_lines.clone();
+                let rdy = watchdog_ready.clone();
                 std::thread::spawn(move || {
                     for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        emit_horizon_stage(&t, &line, &rdy);
                         let _ = t.send(LaunchProgress::Log(line.clone()));
                         if !line.trim().is_empty() {
                             if let Ok(mut g) = rec.lock() {
@@ -1747,8 +1964,10 @@ pub async fn launch_horizon_instance(
             let err_h = child.stderr.take().map(|err| {
                 let t = tx_clone;
                 let rec = recent_lines.clone();
+                let rdy = watchdog_ready;
                 std::thread::spawn(move || {
                     for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                        emit_horizon_stage(&t, &line, &rdy);
                         let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
                         if !line.trim().is_empty() {
                             if let Ok(mut g) = rec.lock() {
@@ -1805,6 +2024,45 @@ fn _verify_sha1(path: &Path, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_wasm_v2_support_via_std_module() {
+        let tmp = std::env::temp_dir().join(format!("skyline-wasm2-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!horizon_supports_wasm_v2(&tmp));
+        std::fs::write(tmp.join("horizon-wasm-std.wasm"), b"wasm").unwrap();
+        assert!(horizon_supports_wasm_v2(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn toggles_and_removes_horizon_shaderpacks_and_resourcepacks() {
+        let tmp = std::env::temp_dir().join(format!("skyline-hpacks-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(tmp.join("shaderpacks")).unwrap();
+        std::fs::create_dir_all(tmp.join("resourcepacks")).unwrap();
+        std::fs::write(tmp.join("horizon-graphics.txt"), "presentMode:auto\npickedShaderPack:\n").unwrap();
+        std::fs::write(tmp.join("shaderpacks").join("daybreak.hshader"), b"shader").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("skyline-branding.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("faithful.zip"), b"pack").unwrap();
+
+        let initial = scan_horizon_hmods(&tmp);
+        assert_eq!(initial.len(), 2);
+        assert!(!initial.iter().any(|m| m.file_name == "skyline-branding.zip"));
+
+        toggle_horizon_hmod(&tmp, "shaderpacks:daybreak", false).unwrap();
+        assert!(tmp.join("shaderpacks").join("daybreak.hshader.disabled").is_file());
+        let after_off = scan_horizon_hmods(&tmp);
+        assert!(!after_off.iter().find(|m| m.id == "shaderpacks:daybreak").unwrap().enabled);
+
+        toggle_horizon_hmod(&tmp, "shaderpacks:daybreak", true).unwrap();
+        assert!(tmp.join("shaderpacks").join("daybreak.hshader").is_file());
+        let gfx = std::fs::read_to_string(tmp.join("horizon-graphics.txt")).unwrap();
+        assert!(gfx.contains("pickedShaderPack:daybreak.hshader"));
+
+        remove_horizon_hmod(&tmp, "daybreak.hshader", "shaderpacks:daybreak").unwrap();
+        assert!(!tmp.join("shaderpacks").join("daybreak.hshader").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn fixes_efficient_frame_pacing_without_touching_other_keys() {

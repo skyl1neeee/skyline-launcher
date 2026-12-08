@@ -733,7 +733,7 @@ pub fn apply_skin_pack_to_instance(
     Ok(())
 }
 
-/// Patches (or restores from `.skyline-orig`) Horizon's prepared player skin PNG files
+/// Patches (or restores from `.skyline-backup`) Horizon's prepared player skin PNG files
 /// under `<res_path>/assets/minecraft/textures/entity/player/{wide,slim}/*.png`.
 fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
     let player_root = res_path
@@ -745,14 +745,21 @@ fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
     if !player_root.exists() {
         return;
     }
-    let backup_root = player_root.join(".skyline-orig");
+    let backup_root = res_path.join(".skyline-backup").join("player");
+    let legacy_orig = player_root.join(".skyline-orig");
 
     for folder in ["wide", "slim"] {
         let dir = player_root.join(folder);
         let bdir = backup_root.join(folder);
+        let old_bdir = legacy_orig.join(folder);
         for name in DEFAULT_SKIN_NAMES {
             let target = dir.join(format!("{name}.png"));
             let backup = bdir.join(format!("{name}.png"));
+            let old_backup = old_bdir.join(format!("{name}.png"));
+            if old_backup.is_file() && !backup.exists() {
+                let _ = std::fs::create_dir_all(&bdir);
+                let _ = std::fs::copy(&old_backup, &backup);
+            }
             if let Some(png_bytes) = skin_png {
                 if !backup.exists() && target.is_file() {
                     let _ = std::fs::create_dir_all(&bdir);
@@ -765,6 +772,9 @@ fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
                 let _ = std::fs::copy(&backup, &target);
             }
         }
+    }
+    if legacy_orig.exists() {
+        let _ = std::fs::remove_dir_all(&legacy_orig);
     }
 }
 

@@ -13,6 +13,7 @@ mod modpacks;
 mod mods;
 mod server;
 mod skins;
+mod splash;
 
 use crate::auth::{
     ms_exchange_auth_code, ms_live_authorize_url, ms_validate_or_refresh, parse_ms_redirect_url,
@@ -76,7 +77,7 @@ use models::{
 };
 use mods::{
     default_vanilla_mods_dir, delete_mod, get_project_versions, import_local_mods,
-    install_modrinth_project, scan_installed_mods, search_modrinth, toggle_mod_enabled,
+    install_modrinth_project, scan_all_instance_addons, search_modrinth, toggle_mod_enabled,
     ModrinthProjectType, ModrinthSearchResponse, ModrinthSort, ModrinthVersion,
 };
 use reqwest::Client;
@@ -1318,7 +1319,8 @@ async fn install_mod(
     };
 
     let pt = ModrinthProjectType::from_slug(&project_type);
-    let target_dir = instance_dir(&data_dir, &inst).join(pt.target_subdir());
+    let inst_dir = instance_dir(&data_dir, &inst);
+    let target_dir = inst_dir.join(pt.target_subdir());
     let installed_files = install_modrinth_project(
         &state.http,
         &project_id,
@@ -1330,8 +1332,11 @@ async fn install_mod(
     )
     .await?;
 
-    let mods_dir = instance_mods_dir(&data_dir, &inst);
-    let installed_mods = scan_installed_mods(&mods_dir);
+    let installed_mods = if inst.engine == GameEngine::RustHorizon {
+        scan_horizon_as_installed_mods(&inst_dir)
+    } else {
+        scan_all_instance_addons(&inst_dir)
+    };
     Ok(InstallModResultDto {
         installed_files,
         installed_mods,
@@ -1350,12 +1355,11 @@ fn list_installed_mods(
             .map_err(|_| "Ошибка блокировки".to_string())?;
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
+    let inst_dir = instance_dir(&data_dir, &inst);
     if inst.engine == GameEngine::RustHorizon {
-        let inst_dir = instance_dir(&data_dir, &inst);
         return Ok(scan_horizon_as_installed_mods(&inst_dir));
     }
-    let mods_dir = instance_mods_dir(&data_dir, &inst);
-    Ok(scan_installed_mods(&mods_dir))
+    Ok(scan_all_instance_addons(&inst_dir))
 }
 
 #[tauri::command]
@@ -1371,14 +1375,14 @@ fn toggle_mod(
             .map_err(|_| "Ошибка блокировки".to_string())?;
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
-    let mods_dir = instance_mods_dir(&data_dir, &inst);
-    let list = scan_installed_mods(&mods_dir);
+    let inst_dir = instance_dir(&data_dir, &inst);
+    let list = scan_all_instance_addons(&inst_dir);
     let entry = list
         .iter()
         .find(|m| m.file_name == file_name)
         .ok_or_else(|| "Файл мода не найден.".to_string())?;
     toggle_mod_enabled(entry)?;
-    Ok(scan_installed_mods(&mods_dir))
+    Ok(scan_all_instance_addons(&inst_dir))
 }
 
 #[tauri::command]
@@ -1394,14 +1398,14 @@ fn remove_mod(
             .map_err(|_| "Ошибка блокировки".to_string())?;
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
-    let mods_dir = instance_mods_dir(&data_dir, &inst);
-    let list = scan_installed_mods(&mods_dir);
+    let inst_dir = instance_dir(&data_dir, &inst);
+    let list = scan_all_instance_addons(&inst_dir);
     let entry = list
         .iter()
         .find(|m| m.file_name == file_name)
         .ok_or_else(|| "Файл мода не найден.".to_string())?;
     delete_mod(entry)?;
-    Ok(scan_installed_mods(&mods_dir))
+    Ok(scan_all_instance_addons(&inst_dir))
 }
 
 #[tauri::command]
@@ -1424,17 +1428,18 @@ async fn pick_and_import_mods(
     .await
     .map_err(|e| e.to_string())?;
 
+    let inst_dir = instance_dir(&data_dir, &inst);
     let mods_dir = instance_mods_dir(&data_dir, &inst);
     let Some(paths) = files else {
         return Ok(ImportModsDto {
             imported_count: 0,
-            installed_mods: scan_installed_mods(&mods_dir),
+            installed_mods: scan_all_instance_addons(&inst_dir),
         });
     };
     let imported_count = import_local_mods(&paths, &mods_dir)?;
     Ok(ImportModsDto {
         imported_count,
-        installed_mods: scan_installed_mods(&mods_dir),
+        installed_mods: scan_all_instance_addons(&inst_dir),
     })
 }
 
@@ -1458,11 +1463,12 @@ fn import_from_vanilla_mods(
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("jar"))
         .collect();
+    let inst_dir = instance_dir(&data_dir, &inst);
     let mods_dir = instance_mods_dir(&data_dir, &inst);
     let imported_count = import_local_mods(&jars, &mods_dir)?;
     Ok(ImportModsDto {
         imported_count,
-        installed_mods: scan_installed_mods(&mods_dir),
+        installed_mods: scan_all_instance_addons(&inst_dir),
     })
 }
 
@@ -1484,8 +1490,8 @@ async fn check_mod_updates(
             .map_err(|_| "Ошибка блокировки".to_string())?;
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
-    let mods_dir = instance_mods_dir(&data_dir, &inst);
-    let installed = scan_installed_mods(&mods_dir);
+    let inst_dir = instance_dir(&data_dir, &inst);
+    let installed = scan_all_instance_addons(&inst_dir);
     let mut futs = FuturesUnordered::new();
 
     for m in installed {
@@ -1493,13 +1499,18 @@ async fn check_mod_updates(
             let client = state.http.clone();
             let mc_ver = inst.mc_version.clone();
             let loader = inst.loader;
+            let pt = match m.loader_hint.as_str() {
+                "Shader" => ModrinthProjectType::Shader,
+                "ResourcePack" => ModrinthProjectType::ResourcePack,
+                _ => ModrinthProjectType::Mod,
+            };
             futs.push(async move {
                 if let Ok(vers) = get_project_versions(
                     &client,
                     &pid,
                     &mc_ver,
                     loader,
-                    ModrinthProjectType::Mod,
+                    pt,
                 )
                 .await
                 {
@@ -3034,7 +3045,7 @@ fn import_discovered_build(
 
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.5.0")
+        .user_agent("skyline-launcher/0.5.1")
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();

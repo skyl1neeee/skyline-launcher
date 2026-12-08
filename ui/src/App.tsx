@@ -30,6 +30,8 @@ import type {
 import { BackdropCanvas } from "./components/BackdropCanvas";
 import { AtmosphericEffects } from "./components/AtmosphericEffects";
 import { CustomCursor } from "./components/CustomCursor";
+import { LaunchStatusBar } from "./components/LaunchStatusBar";
+import type { LaunchUiStatus } from "./components/LaunchStatusBar";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import {
@@ -83,6 +85,30 @@ function getInitialPreviewTab(): NavTab {
     return tab as NavTab;
   }
   return "home";
+}
+
+function inferLaunchPercent(stage: string, prev: number): number {
+  const s = stage.toLowerCase();
+  if (!s) return prev;
+  if (s.includes("запущен") || s.includes("first frame") || s.includes("sound engine")) {
+    return 100;
+  }
+  if (s.includes("vulkan") || s.includes("ресурс") || s.includes("застав")) {
+    return Math.max(prev, 86);
+  }
+  if (s.includes("wasm") || s.includes("инициализац") || s.includes("загрузчик")) {
+    return Math.max(prev, 72);
+  }
+  if (s.includes("запуск horizon") || s.includes("запуск minecraft")) {
+    return Math.max(prev, 62);
+  }
+  if (s.includes("скин") || s.includes("оформлен")) {
+    return Math.max(prev, 52);
+  }
+  if (s.includes("скачиван") || s.includes("файл") || s.includes("java") || s.includes("библиотек")) {
+    return Math.max(prev, 32);
+  }
+  return Math.max(prev, 14);
 }
 
 function parseHexRgb(hex: string): [number, number, number] {
@@ -241,6 +267,9 @@ export function App() {
   const [cloudAuthChecked, setCloudAuthChecked] = useState(false);
   const [isLaunching, setIsLaunching] = useState(false);
   const [launchStage, setLaunchStage] = useState("");
+  const [launchStatus, setLaunchStatus] = useState<LaunchUiStatus>("idle");
+  const [launchPercent, setLaunchPercent] = useState(0);
+  const [launchElapsedSec, setLaunchElapsedSec] = useState(0);
   const [launchProgress, setLaunchProgress] = useState<{
     label: string;
     current: number;
@@ -293,6 +322,15 @@ export function App() {
   }, [config]);
 
   const activeTheme: ThemeSettings = config?.theme ?? DEFAULT_THEME;
+
+  useEffect(() => {
+    if (!isLaunching) return;
+    setLaunchElapsedSec(0);
+    const id = window.setInterval(() => {
+      setLaunchElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isLaunching]);
 
   // Apply live CSS variables whenever theme changes
   useEffect(() => {
@@ -352,9 +390,17 @@ export function App() {
       if (payload.kind === "stage") {
         setLaunchStage(payload.stage);
         setLaunchProgress(null);
+        setLaunchPercent((p) => inferLaunchPercent(payload.stage, p));
+        setLaunchStatus(
+          payload.stage.toLowerCase().includes("запущен") ? "running" : "launching"
+        );
         setLogs((prev) => [...prev.slice(-2200), `[Лаунчер] ${payload.stage}`]);
       } else if (payload.kind === "progress") {
         setLaunchStage(payload.label);
+        setLaunchStatus("launching");
+        if (payload.total > 0) {
+          setLaunchPercent(Math.round((payload.current / payload.total) * 100));
+        }
         setLaunchProgress({
           label: payload.label,
           current: payload.current,
@@ -365,6 +411,8 @@ export function App() {
       } else if (payload.kind === "finished") {
         setIsLaunching(false);
         setLaunchProgress(null);
+        setLaunchStatus(payload.ok ? "success" : "error");
+        setLaunchPercent(payload.ok ? 100 : 0);
         setLaunchStage(payload.ok ? payload.message : `Ошибка: ${payload.message}`);
         setLogs((prev) => [
           ...prev.slice(-2200),
@@ -617,6 +665,8 @@ export function App() {
       return;
     }
     setIsLaunching(true);
+    setLaunchStatus("launching");
+    setLaunchPercent(8);
     setLaunchStage("Подготовка запуска...");
     setLaunchProgress(null);
     setLogs((prev) => [
@@ -627,7 +677,8 @@ export function App() {
       await api.launchInstance(id, serverOverride ?? null);
     } catch (e) {
       setIsLaunching(false);
-      setLaunchStage("");
+      setLaunchStatus("error");
+      setLaunchStage(`Ошибка: ${e}`);
       showToast(String(e), true);
     }
   };
@@ -924,6 +975,14 @@ export function App() {
                       isLaunching={isLaunching}
                       launchStage={launchStage}
                       launchProgress={launchProgress}
+                      launchPercent={launchPercent}
+                      launchElapsedSec={launchElapsedSec}
+                      launchStatus={launchStatus}
+                      onDismissLaunchStatus={() => {
+                        setLaunchStage("");
+                        setLaunchStatus("idle");
+                        setLaunchPercent(0);
+                      }}
                       tiltEnabled={activeTheme.tilt_enabled}
                       spotlightEnabled={activeTheme.spotlight_enabled}
                       onLaunch={() => handleLaunch()}
@@ -1189,6 +1248,7 @@ export function App() {
                         }
                       }}
                       onToast={showToast}
+                      themeAccentHex={activeTheme.accent_hex}
                     />
                   )}
 
@@ -1277,46 +1337,27 @@ export function App() {
         onInstallVersion={handleInstallSpecificModVersion}
       />
 
-      {/* Persistent Mini Launch Bar */}
+      {/* Persistent Docked Launch Status Bar */}
       <AnimatePresence>
         {isLaunching && activeTab !== "home" && activeTab !== "logs" && (
-          <motion.button
+          <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
-            onClick={() => setActiveTab("logs")}
-            className="glass-panel"
-            style={{
-              position: "fixed",
-              left: 250,
-              bottom: 18,
-              zIndex: 150,
-              padding: "10px 16px",
-              borderRadius: 14,
-              borderColor: "rgba(var(--accent-rgb), 0.45)",
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              color: "#F8FAFC",
-              fontSize: 12.5,
-            }}
+            transition={{ type: "spring", stiffness: 300, damping: 28 }}
           >
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: "50%",
-                background: "var(--accent)",
-                boxShadow: "0 0 10px var(--accent)",
-              }}
+            <LaunchStatusBar
+              variant="docked"
+              isLaunching={isLaunching}
+              launchStage={launchStage}
+              launchProgress={launchProgress}
+              launchPercent={launchPercent}
+              elapsedSec={launchElapsedSec}
+              status={launchStatus}
+              instanceName={activeInstance?.name || "Сборка Minecraft"}
+              onOpenLogs={() => setActiveTab("logs")}
             />
-            <span>{launchProgress ? launchProgress.label : launchStage}</span>
-            {launchProgress && launchProgress.total > 0 && (
-              <span className="font-mono" style={{ color: "var(--accent)" }}>
-                {Math.round((launchProgress.current / launchProgress.total) * 100)}%
-              </span>
-            )}
-          </motion.button>
+          </motion.div>
         )}
       </AnimatePresence>
 

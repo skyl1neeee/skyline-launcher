@@ -31,7 +31,7 @@ interface HorizonModsViewProps {
   activeInstance: Instance;
   onSelectInstance: (id: string) => void;
   onModsUpdated: (mods: InstalledMod[]) => void;
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
   onGoProfiles: () => void;
 }
 
@@ -140,7 +140,7 @@ export function HorizonModsView({
       setState(s);
       await syncSidebarAndHomeMods();
     } catch (e) {
-      onNotify(String(e));
+      onNotify(String(e), true);
     } finally {
       setLoading(false);
     }
@@ -265,7 +265,7 @@ export function HorizonModsView({
       setState(updatedState);
       await syncSidebarAndHomeMods();
     } catch (e) {
-      onNotify(String(e));
+      onNotify(String(e), true);
     } finally {
       setSaving(false);
     }
@@ -285,7 +285,7 @@ export function HorizonModsView({
       });
       setHits(resp.hits);
     } catch (e) {
-      onNotify(String(e));
+      onNotify(String(e), true);
     } finally {
       setSearchingPacks(false);
     }
@@ -305,7 +305,7 @@ export function HorizonModsView({
       await syncSidebarAndHomeMods();
       onNotify(`Установлено для Horizon: ${rm.name}`);
     } catch (e) {
-      onNotify(`Ошибка установки «${rm.name}»: ${e}`);
+      onNotify(`Ошибка установки «${rm.name}»: ${e}`, true);
     } finally {
       setInstallingRemoteId(null);
     }
@@ -356,10 +356,14 @@ export function HorizonModsView({
           <MagneticButton
             className="studio-btn"
             onClick={async () => {
-              const updated = await api.pickAndImportHorizonMods(activeInstance.id);
-              setState(updated);
-              await syncSidebarAndHomeMods();
-              onNotify("Пакеты .hmod обновлены.");
+              try {
+                const updated = await api.pickAndImportHorizonMods(activeInstance.id);
+                setState(updated);
+                await syncSidebarAndHomeMods();
+                onNotify("Пакеты .hmod обновлены.");
+              } catch (e) {
+                onNotify(String(e), true);
+              }
             }}
           >
             <Plus size={14} />
@@ -795,10 +799,14 @@ export function HorizonModsView({
             <MagneticButton
               className="studio-btn studio-btn-jade"
               onClick={async () => {
-                const updated = await api.pickAndImportHorizonMods(activeInstance.id);
-                setState(updated);
-                await syncSidebarAndHomeMods();
-                onNotify("Пакеты .hmod обновлены.");
+                try {
+                  const updated = await api.pickAndImportHorizonMods(activeInstance.id);
+                  setState(updated);
+                  await syncSidebarAndHomeMods();
+                  onNotify("Пакеты .hmod обновлены.");
+                } catch (e) {
+                  onNotify(String(e), true);
+                }
               }}
             >
               <Plus size={14} />
@@ -832,7 +840,6 @@ export function HorizonModsView({
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {filteredLocalMods.map((m) => {
-                  const isHmod = !m.folder || m.folder === "horizon-mods";
                   return (
                     <SpotlightCard
                       key={`${m.folder || "hmod"}-${m.file_name}`}
@@ -923,11 +930,11 @@ export function HorizonModsView({
                       </div>
 
                       <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
-                        {isHmod && (
-                          <button
-                            className={m.enabled ? "studio-btn studio-btn-jade" : "studio-btn"}
-                            style={{ padding: "7px 12px", fontSize: 12 }}
-                            onClick={async () => {
+                        <button
+                          className={m.enabled ? "studio-btn studio-btn-jade" : "studio-btn"}
+                          style={{ padding: "7px 12px", fontSize: 12 }}
+                          onClick={async () => {
+                            try {
                               const updated = await api.toggleHorizonMod(
                                 activeInstance.id,
                                 m.id,
@@ -935,24 +942,30 @@ export function HorizonModsView({
                               );
                               setState(updated);
                               await syncSidebarAndHomeMods();
-                            }}
-                          >
-                            <Power size={13} />
-                            {m.enabled ? "Включён" : "Выключен"}
-                          </button>
-                        )}
+                            } catch (e) {
+                              onNotify(String(e), true);
+                            }
+                          }}
+                        >
+                          <Power size={13} />
+                          {m.enabled ? "Включён" : "Выключен"}
+                        </button>
                         <button
                           className="studio-btn studio-btn-danger"
                           style={{ padding: "7px 10px" }}
                           onClick={async () => {
-                            const updated = await api.removeHorizonMod(
-                              activeInstance.id,
-                              m.file_name,
-                              m.id
-                            );
-                            setState(updated);
-                            await syncSidebarAndHomeMods();
-                            onNotify(`Удалено: ${m.name}`);
+                            try {
+                              const updated = await api.removeHorizonMod(
+                                activeInstance.id,
+                                m.file_name,
+                                m.id
+                              );
+                              setState(updated);
+                              await syncSidebarAndHomeMods();
+                              onNotify(`Удалено: ${m.name}`);
+                            } catch (e) {
+                              onNotify(String(e), true);
+                            }
                           }}
                         >
                           <Trash2 size={14} />

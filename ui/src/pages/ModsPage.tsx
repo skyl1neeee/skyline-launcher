@@ -82,6 +82,7 @@ export function ModsPage({
   };
 
   useEffect(() => {
+    setUpdatesMap({});
     if (activeInstance && activeInstance.engine !== "RustHorizon") {
       setPage(0);
       runSearch(0, projectType, sort);
@@ -193,7 +194,7 @@ export function ModsPage({
         activeInstance={activeInstance}
         onSelectInstance={onSelectInstance}
         onModsUpdated={onModsUpdated}
-        onNotify={(msg) => onToast(msg, false)}
+        onNotify={(msg, isErr) => onToast(msg, Boolean(isErr))}
         onGoProfiles={onGoProfiles ?? (() => {})}
       />
     );
@@ -343,13 +344,13 @@ export function ModsPage({
                     fontSize: 12.5,
                     background:
                       projectType === pt.id
-                        ? "rgba(56, 189, 248, 0.16)"
+                        ? "rgba(var(--accent-rgb), 0.16)"
                         : "rgba(255,255,255,0.04)",
                     borderColor:
                       projectType === pt.id
-                        ? "rgba(56, 189, 248, 0.45)"
+                        ? "rgba(var(--accent-rgb), 0.45)"
                         : "rgba(255,255,255,0.08)",
-                    color: projectType === pt.id ? "#7DD3FC" : "var(--text-secondary)",
+                    color: projectType === pt.id ? "var(--accent)" : "var(--text-secondary)",
                   }}
                 >
                   {pt.label}
@@ -674,10 +675,14 @@ export function ModsPage({
               className="studio-btn studio-btn-jade"
               onClick={async () => {
                 if (!activeInstance) return;
-                const res = await api.pickAndImportMods(activeInstance.id);
-                onModsUpdated(res.installed_mods);
-                if (res.imported_count > 0) {
-                  onToast(`Добавлено модов: ${res.imported_count}`);
+                try {
+                  const res = await api.pickAndImportMods(activeInstance.id);
+                  onModsUpdated(res.installed_mods);
+                  if (res.imported_count > 0) {
+                    onToast(`Добавлено модов: ${res.imported_count}`);
+                  }
+                } catch (e) {
+                  onToast(String(e), true);
                 }
               }}
             >
@@ -690,9 +695,13 @@ export function ModsPage({
                 className="studio-btn"
                 onClick={async () => {
                   if (!activeInstance) return;
-                  const res = await api.importFromVanillaMods(activeInstance.id);
-                  onModsUpdated(res.installed_mods);
-                  onToast(`Импортировано из .minecraft/mods: ${res.imported_count}`);
+                  try {
+                    const res = await api.importFromVanillaMods(activeInstance.id);
+                    onModsUpdated(res.installed_mods);
+                    onToast(`Импортировано из .minecraft/mods: ${res.imported_count}`);
+                  } catch (e) {
+                    onToast(String(e), true);
+                  }
                 }}
               >
                 Импорт из .minecraft

@@ -28,6 +28,7 @@ import { SkinViewerCanvas } from "../components/SkinViewerCanvas";
 import { SwipeCardDeck } from "../components/SwipeCardDeck";
 import type { SwipeDeckCardItem } from "../components/SwipeCardDeck";
 import { FirstTimeTagModal } from "../components/FirstTimeTagModal";
+import { deriveThemeShade } from "../utils/themeColors";
 
 const RANDOM_PREFIXES = ["Obsidian", "Jade", "Nether", "Ender", "Vortex", "Astra", "Frost", "Krypton"];
 const RANDOM_SUFFIXES = ["Craft", "Blade", "Fox", "Runner", "Knight", "Core", "Walker", "Pulse"];
@@ -56,6 +57,7 @@ interface AccountsPageProps {
   onClearAvatar: (id: string) => Promise<void>;
   onAccountsMutated: (dto: AccountsMutationDto) => void;
   onToast: (msg: string, isError?: boolean) => void;
+  themeAccentHex?: string;
 }
 
 export function AccountsPage({
@@ -73,6 +75,7 @@ export function AccountsPage({
   onClearAvatar,
   onAccountsMutated,
   onToast,
+  themeAccentHex = "#7C9CFF",
 }: AccountsPageProps) {
   const [deckIndex, setDeckIndex] = useState(0);
 
@@ -345,36 +348,46 @@ export function AccountsPage({
     }
   };
 
+  const shades = useMemo(
+    () => ({
+      skyline: deriveThemeShade(themeAccentHex, 0, 1.0, 0),
+      elyby: deriveThemeShade(themeAccentHex, -16, 0.92, 2),
+      microsoft: deriveThemeShade(themeAccentHex, 18, 0.88, -1),
+      offline: deriveThemeShade(themeAccentHex, -8, 0.5, 4),
+    }),
+    [themeAccentHex]
+  );
+
   const badgeStyle = (kind: Account["kind"]) => {
     if (kind === "Microsoft") {
       return {
-        color: "#22C55E",
+        color: shades.microsoft.hex,
         label: "Mojang / Microsoft",
         spotlight: "ОФИЦИАЛЬНЫЙ АККАУНТ MOJANG • ЛИЦЕНЗИОННЫЙ ВХОД",
-        bg: "linear-gradient(125deg, rgba(34,197,94,0.14), rgba(15,19,30,0.78))",
+        bg: shades.microsoft.spotlightBg,
       };
     }
     if (kind === "SkylineCloud") {
       return {
-        color: "var(--accent)",
+        color: shades.skyline.hex,
         label: "Skyline Cloud",
         spotlight: "АКТИВНЫЙ SKYLINE CLOUD • СИНХРОНИЗАЦИЯ ПРОФИЛЯ И СКИНА",
-        bg: "linear-gradient(125deg, rgba(var(--accent-rgb), 0.14), rgba(15,19,30,0.78))",
+        bg: shades.skyline.spotlightBg,
       };
     }
     if (kind === "ElyBy") {
       return {
-        color: "#38BDF8",
+        color: shades.elyby.hex,
         label: "Ely.by",
         spotlight: "АКТИВНЫЙ ELY.BY ПРОФИЛЬ • AUTHLIB-INJECTOR ВКЛЮЧЁН",
-        bg: "linear-gradient(125deg, rgba(56,189,248,0.12), rgba(15,19,30,0.75))",
+        bg: shades.elyby.spotlightBg,
       };
     }
     return {
-      color: "#FBBF24",
+      color: shades.offline.hex,
       label: "Оффлайн",
       spotlight: "АКТИВНЫЙ ОФФЛАЙН-ПРОФИЛЬ",
-      bg: "linear-gradient(125deg, rgba(245,158,11,0.12), rgba(15,19,30,0.75))",
+      bg: shades.offline.spotlightBg,
     };
   };
 
@@ -388,10 +401,9 @@ export function AccountsPage({
           cloudMode === "register"
             ? "Регистрация в облаке Skyline — бесплатно и с друзьями"
             : "Войдите в свой аккаунт Skyline Cloud",
-        accentColor: "#7C9CFF",
-        accentGlow: "rgba(124, 156, 255, 0.26)",
-        headerGradient:
-          "linear-gradient(145deg, #161C2B 0%, #1C2336 52%, #111520 100%)",
+        accentColor: shades.skyline.hex,
+        accentGlow: shades.skyline.glow,
+        headerGradient: shades.skyline.headerGradient,
         brandIcon: <Crown size={18} />,
         medallionIcon: <Cloud size={22} />,
         renderContent: () => (
@@ -473,10 +485,9 @@ export function AccountsPage({
               className="deck-cta"
               style={{
                 marginTop: 4,
-                background:
-                  "linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%)",
-                color: "var(--btn-accent-fg, #FFFFFF)",
-                boxShadow: "0 8px 22px rgba(var(--accent-rgb), 0.28)",
+                background: shades.skyline.ctaGradient,
+                color: shades.skyline.fg,
+                boxShadow: `0 8px 22px ${shades.skyline.glow}`,
               }}
             >
               {cloudMode === "register" ? <UserPlus size={15} /> : <LogIn size={15} />}
@@ -500,7 +511,7 @@ export function AccountsPage({
               style={{
                 background: "none",
                 border: "none",
-                color: "var(--accent)",
+                color: shades.skyline.hex,
                 fontWeight: 700,
                 cursor: "pointer",
                 padding: 0,
@@ -518,10 +529,9 @@ export function AccountsPage({
         brandLabel: "Ely.by",
         title: "Вход через Ely.by",
         subtitle: "Скины, плащи и авторизация Authlib-Injector",
-        accentColor: "#38BDF8",
-        accentGlow: "rgba(56, 189, 248, 0.32)",
-        headerGradient:
-          "linear-gradient(145deg, #132238 0%, #1B3352 52%, #0F1A2C 100%)",
+        accentColor: shades.elyby.hex,
+        accentGlow: shades.elyby.glow,
+        headerGradient: shades.elyby.headerGradient,
         brandIcon: <Shield size={18} />,
         medallionIcon: <Shield size={22} />,
         renderContent: () => (
@@ -613,9 +623,9 @@ export function AccountsPage({
               className="deck-cta"
               style={{
                 marginTop: 4,
-                background: "linear-gradient(135deg, #38BDF8 0%, #2563EB 100%)",
-                color: "#FFFFFF",
-                boxShadow: "0 10px 26px rgba(56, 189, 248, 0.34)",
+                background: shades.elyby.ctaGradient,
+                color: shades.elyby.fg,
+                boxShadow: `0 10px 26px ${shades.elyby.glow}`,
               }}
             >
               <Shield size={15} />
@@ -632,7 +642,7 @@ export function AccountsPage({
               style={{
                 background: "none",
                 border: "none",
-                color: "#38BDF8",
+                color: shades.elyby.hex,
                 fontWeight: 700,
                 cursor: "pointer",
                 padding: 0,
@@ -654,10 +664,9 @@ export function AccountsPage({
         brandLabel: "Microsoft",
         title: "Mojang / Microsoft",
         subtitle: "Официальная лицензия и облачные скины Mojang",
-        accentColor: "#22C55E",
-        accentGlow: "rgba(34, 197, 94, 0.32)",
-        headerGradient:
-          "linear-gradient(145deg, #12291E 0%, #193D2A 52%, #0E1F17 100%)",
+        accentColor: shades.microsoft.hex,
+        accentGlow: shades.microsoft.glow,
+        headerGradient: shades.microsoft.headerGradient,
         brandIcon: <Gamepad2 size={18} />,
         medallionIcon: <LogIn size={22} />,
         renderContent: () => (
@@ -683,9 +692,9 @@ export function AccountsPage({
               disabled={msBusy}
               className="deck-cta"
               style={{
-                background: "linear-gradient(135deg, #22C55E 0%, #15803D 100%)",
-                color: "#041D0B",
-                boxShadow: "0 10px 26px rgba(34, 197, 94, 0.34)",
+                background: shades.microsoft.ctaGradient,
+                color: shades.microsoft.fg,
+                boxShadow: `0 10px 26px ${shades.microsoft.glow}`,
               }}
               onClick={async () => {
                 setMsBusy(true);
@@ -729,10 +738,9 @@ export function AccountsPage({
         brandLabel: "Оффлайн",
         title: "Локальный профиль",
         subtitle: "Игра без интернета со своим локальным скином",
-        accentColor: "#FBBF24",
-        accentGlow: "rgba(251, 191, 36, 0.3)",
-        headerGradient:
-          "linear-gradient(145deg, #2A2012 0%, #3D2C14 52%, #1D160E 100%)",
+        accentColor: shades.offline.hex,
+        accentGlow: shades.offline.glow,
+        headerGradient: shades.offline.headerGradient,
         brandIcon: <UserPlus size={18} />,
         medallionIcon: <Dices size={22} />,
         renderContent: () => (
@@ -764,7 +772,7 @@ export function AccountsPage({
                 onClick={rollNickname}
                 title="Сгенерировать случайный ник"
               >
-                <Dices size={16} color="#FBBF24" />
+                <Dices size={16} color={shades.offline.hex} />
               </button>
             </div>
 
@@ -785,9 +793,9 @@ export function AccountsPage({
               className="deck-cta"
               style={{
                 marginTop: 2,
-                background: "linear-gradient(135deg, #FBBF24 0%, #D97706 100%)",
-                color: "#1B1102",
-                boxShadow: "0 10px 24px rgba(245, 158, 11, 0.3)",
+                background: shades.offline.ctaGradient,
+                color: shades.offline.fg,
+                boxShadow: `0 10px 24px ${shades.offline.glow}`,
               }}
             >
               <UserPlus size={15} />
@@ -820,6 +828,7 @@ export function AccountsPage({
       msError,
       offlineNick,
       creatingOffline,
+      shades,
     ]
   );
 

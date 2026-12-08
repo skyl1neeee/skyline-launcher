@@ -301,7 +301,11 @@ pub async fn install_modrinth_project(
 
         let dest = target_dir.join(&file.filename);
         let disabled_dest = target_dir.join(format!("{}.disabled", file.filename));
-        if !dest.exists() && !disabled_dest.exists() {
+        if disabled_dest.exists() && !dest.exists() {
+            std::fs::rename(&disabled_dest, &dest)
+                .map_err(|e| format!("Не удалось включить {}: {e}", file.filename))?;
+            installed_names.push(file.filename.clone());
+        } else if !dest.exists() {
             download_and_verify_file(client, file, &dest).await?;
             installed_names.push(file.filename.clone());
         }
@@ -318,7 +322,38 @@ pub async fn install_modrinth_project(
                 if dep.dependency_type == "required" {
                     if let Some(ref dep_pid) = dep.project_id {
                         if !visited_projects.contains(dep_pid) {
-                            queue.push((Some(dep_pid.clone()), dep.version_id.clone()));
+                            let resolved_ver = if dep.version_id.is_some() {
+                                dep.version_id.clone()
+                            } else {
+                                // Try exact mc_version first, then fallback to any version for this loader
+                                let exact = get_project_versions(
+                                    client,
+                                    dep_pid,
+                                    mc_version,
+                                    loader,
+                                    ModrinthProjectType::Mod,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|vs| pick_best_version(&vs).map(|v| v.id.clone()));
+
+                                match exact {
+                                    Some(id) => Some(id),
+                                    None => get_project_versions(
+                                        client,
+                                        dep_pid,
+                                        "",
+                                        loader,
+                                        ModrinthProjectType::Mod,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|vs| pick_best_version(&vs).map(|v| v.id.clone())),
+                                }
+                            };
+                            if let Some(vid) = resolved_ver {
+                                queue.push((Some(dep_pid.clone()), Some(vid)));
+                            }
                         }
                     } else if let Some(ref dep_vid) = dep.version_id {
                         queue.push((None, Some(dep_vid.clone())));
@@ -417,6 +452,67 @@ pub fn scan_installed_mods(mods_dir: &Path) -> Vec<InstalledMod> {
             modrinth_project_id: mr_rec.map(|r| r.project_id.clone()),
             modrinth_version_id: mr_rec.map(|r| r.version_id.clone()),
         });
+    }
+
+    result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    result
+}
+
+/// Scans `<instance_dir>/mods` plus `resourcepacks/` and `shaderpacks/` for a complete Java add-ons list.
+pub fn scan_all_instance_addons(inst_dir: &Path) -> Vec<InstalledMod> {
+    let mut result = scan_installed_mods(&inst_dir.join("mods"));
+
+    for (folder, hint, default_desc) in [
+        ("resourcepacks", "ResourcePack", "Ресурс-пак"),
+        ("shaderpacks", "Shader", "Шейдер-пак"),
+    ] {
+        let dir = inst_dir.join(folder);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let meta_map = load_modrinth_manifest(&dir);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let lower = file_name.to_lowercase();
+            let enabled = if lower.ends_with(".zip") {
+                true
+            } else if lower.ends_with(".zip.disabled") {
+                false
+            } else {
+                continue;
+            };
+            let base_key = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+            let base_lower = base_key.to_lowercase();
+            if folder == "resourcepacks"
+                && (base_lower == "skyline-skin.zip" || base_lower == "skyline-branding.zip")
+            {
+                continue;
+            }
+            let stem = Path::new(base_key)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(base_key)
+                .to_string();
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let mr_rec = meta_map.get(base_key);
+            result.push(InstalledMod {
+                file_name,
+                file_path: path,
+                enabled,
+                name: stem.clone(),
+                version: hint.to_string(),
+                mod_id: format!("{folder}:{stem}"),
+                description: default_desc.to_string(),
+                loader_hint: hint.to_string(),
+                size_bytes,
+                modrinth_project_id: mr_rec.map(|r| r.project_id.clone()),
+                modrinth_version_id: mr_rec.map(|r| r.version_id.clone()),
+            });
+        }
     }
 
     result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -718,6 +814,38 @@ description="Recipe viewer"
 
         delete_mod(sodium_disabled).unwrap();
         assert_eq!(scan_installed_mods(&tmp).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scans_toggles_and_deletes_resourcepacks_and_shaders_excluding_skyline_packs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustmc-addons-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("mods")).unwrap();
+        std::fs::create_dir_all(tmp.join("resourcepacks")).unwrap();
+        std::fs::create_dir_all(tmp.join("shaderpacks")).unwrap();
+
+        std::fs::write(tmp.join("resourcepacks").join("skyline-skin.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("skyline-branding.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("Faithful.zip"), b"pack").unwrap();
+        std::fs::write(tmp.join("shaderpacks").join("Complementary.zip"), b"shader").unwrap();
+
+        let addons = scan_all_instance_addons(&tmp);
+        assert_eq!(addons.len(), 2);
+        assert!(!addons.iter().any(|a| a.file_name.contains("skyline-")));
+
+        let rp = addons.iter().find(|a| a.loader_hint == "ResourcePack").unwrap().clone();
+        toggle_mod_enabled(&rp).unwrap();
+        let toggled = scan_all_instance_addons(&tmp);
+        let rp_off = toggled.iter().find(|a| a.loader_hint == "ResourcePack").unwrap().clone();
+        assert!(!rp_off.enabled);
+        assert!(rp_off.file_name.ends_with(".zip.disabled"));
+
+        delete_mod(&rp_off).unwrap();
+        assert_eq!(scan_all_instance_addons(&tmp).len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -321,7 +321,7 @@ export function CustomizationPage({
                 onChange={(v) => update({ snow_enabled: v })}
               />
               <MiniToggle
-                label="Дым от курсора"
+                label="Волны на фоне"
                 checked={theme.smoke_enabled ?? true}
                 onChange={(v) => update({ smoke_enabled: v })}
               />

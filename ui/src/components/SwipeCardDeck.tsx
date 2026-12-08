@@ -200,13 +200,14 @@ export function SwipeCardDeck({
         </button>
         )}
 
-        {/* Cards Stack with Adjacent 3D Peek */}
+        {/* Cards Stack with Smooth Mounted 3D Transitions */}
         <div
           style={{
             position: "relative",
             width: "100%",
             maxWidth: 452,
-            minHeight: 504,
+            height: 516,
+            perspective: 1200,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
@@ -215,9 +216,7 @@ export function SwipeCardDeck({
           {cards.map((card, idx) => {
             const offset = circularDeckOffset(idx, activeIndex, cards.length);
             const isCenter = offset === 0;
-            const isVisible = Math.abs(offset) <= 1;
-
-            if (!isVisible) return null;
+            const isAdjacent = Math.abs(offset) <= 1;
 
             return (
               <motion.div
@@ -233,32 +232,28 @@ export function SwipeCardDeck({
                     goPrev();
                   }
                 }}
-                initial={{
-                  x: offset * 430,
-                  y: 34,
-                  scale: isCenter ? 0.86 : 0.72,
-                  opacity: 0,
-                  rotateY: offset * -18,
-                }}
+                initial={false}
                 animate={{
                   x: offset * 336,
-                  y: 0,
-                  scale: isCenter ? 1 : 0.85,
-                  opacity: isCenter ? 1 : 0.36,
+                  y: isCenter ? 0 : 8,
+                  scale: isCenter ? 1 : isAdjacent ? 0.85 : 0.78,
+                  opacity: isCenter ? 1 : isAdjacent ? 0.4 : 0,
                   rotateY: offset * -10,
-                  zIndex: isCenter ? 10 : 4,
+                  zIndex: isCenter ? 10 : isAdjacent ? 4 : 1,
                 }}
                 transition={{
                   type: "spring",
-                  stiffness: 320,
-                  damping: 28,
-                  mass: 0.88,
+                  stiffness: 165,
+                  damping: 26,
+                  mass: 1.05,
                 }}
                 style={{
-                  position: isCenter ? "relative" : "absolute",
+                  position: "absolute",
+                  inset: 0,
+                  margin: "auto",
                   width: "100%",
                   maxWidth: 452,
-                  minHeight: 500,
+                  height: 502,
                   borderRadius: 26,
                   overflow: "hidden",
                   border: isCenter
@@ -269,14 +264,15 @@ export function SwipeCardDeck({
                   boxShadow: isCenter
                     ? `0 24px 56px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255,255,255,0.06) inset, 0 10px 36px ${card.accentGlow}`
                     : "0 18px 36px rgba(0, 0, 0, 0.5)",
-                  pointerEvents: "auto",
-                  cursor: isCenter ? "default" : "pointer",
+                  pointerEvents: isAdjacent ? "auto" : "none",
+                  cursor: isCenter ? "default" : isAdjacent ? "pointer" : "default",
                   display: "flex",
                   flexDirection: "column",
-                  filter: isCenter ? "none" : "blur(0.6px)",
+                  filter: isCenter ? "none" : "blur(0.5px)",
+                  transition: "border-color 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s cubic-bezier(0.22, 1, 0.36, 1)",
                 }}
                 onClick={() => {
-                  if (!isCenter) goTo(idx);
+                  if (!isCenter && isAdjacent) goTo(idx);
                 }}
               >
                 {/* Curved Top Banner (Photo 3 Signature Chevron Header) */}

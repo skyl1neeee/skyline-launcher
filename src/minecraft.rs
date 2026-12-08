@@ -876,6 +876,25 @@ pub async fn build_java_launch_plan(
     )
     .await;
 
+    if let Err(err) =
+        crate::splash::apply_skyline_splash_to_instance(&inst_dir, &instance.mc_version, false, None)
+    {
+        send_progress(
+            &tx,
+            LaunchProgress::Log(format!(
+                "[Оформление] Предупреждение: не удалось применить заставку Skyline: {err}"
+            )),
+        );
+    } else {
+        send_progress(
+            &tx,
+            LaunchProgress::Log(
+                "[Оформление] Применена кастомная заставка загрузки Skyline Launcher."
+                    .to_string(),
+            ),
+        );
+    }
+
     Ok(PreparedJavaLaunch {
         java_exe,
         inst_dir,
@@ -884,6 +903,26 @@ pub async fn build_java_launch_plan(
         game_args,
         required_java,
     })
+}
+
+fn emit_java_stage(t: &Sender<LaunchProgress>, line: &str) {
+    if line.contains("Loading Minecraft")
+        || line.contains("Loading 4 mods")
+        || line.contains("Forge mod loading")
+        || line.contains("NeoForge")
+    {
+        send_progress(
+            t,
+            LaunchProgress::Stage("Инициализация загрузчика и модов...".to_string()),
+        );
+    } else if line.contains("Reloading ResourceManager") {
+        send_progress(
+            t,
+            LaunchProgress::Stage("Загрузка ресурсов и заставки Skyline...".to_string()),
+        );
+    } else if line.contains("Sound engine started") || line.contains("Created: 1024x") {
+        send_progress(t, LaunchProgress::Stage("Minecraft запущен!".to_string()));
+    }
 }
 
 pub async fn prepare_and_launch(
@@ -937,6 +976,7 @@ pub async fn prepare_and_launch(
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
+                emit_java_stage(&tx_out, &line);
                 let _ = tx_out.send(LaunchProgress::Log(line.clone()));
                 if !line.trim().is_empty() {
                     if let Ok(mut g) = rec.lock() {
@@ -956,6 +996,7 @@ pub async fn prepare_and_launch(
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                emit_java_stage(&tx_err, &line);
                 let _ = tx_err.send(LaunchProgress::Log(format!("[STDERR] {line}")));
                 if !line.trim().is_empty() {
                     if let Ok(mut g) = rec.lock() {

@@ -4,7 +4,7 @@
 
 **Нативный лаунчер нового поколения для Minecraft (Java Edition + Rust Horizon 26.3) в спокойном матовом стиле Antigravity с единым профилем Supabase, мульти-привязкой аккаунтов, живыми статусами друзей и низкопинговым кооперативом.**
 
-[![Release v0.5.0](https://img.shields.io/badge/Release-v0.5.0-7C9CFF?style=for-the-badge&labelColor=141821)](https://github.com/skyl1neeee/skyline-launcher/releases)
+[![Release v0.5.1](https://img.shields.io/badge/Release-v0.5.1-7C9CFF?style=for-the-badge&labelColor=141821)](https://github.com/skyl1neeee/skyline-launcher/releases)
 ![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-7C9CFF?style=for-the-badge&logo=windows&logoColor=0B0D12&labelColor=141821)
 ![Core](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-5B7CFA?style=for-the-badge&logo=rust&logoColor=FFFFFF&labelColor=141821)
 ![Frontend](https://img.shields.io/badge/UI-React%2019%20%2B%20TypeScript-38BDF8?style=for-the-badge&logo=react&logoColor=0B0D12&labelColor=141821)
@@ -15,14 +15,14 @@
 
 ---
 
-## 📸 Интерфейс v0.5.0 (Antigravity UI)
+## 📸 Интерфейс v0.5.1 (Antigravity UI)
 
 <table>
 <tr>
 <td align="center" width="50%">
-  <img src="docs/preview-home.png" alt="Главный экран Skyline Launcher v0.5.0" />
+  <img src="docs/preview-home.png" alt="Главный экран Skyline Launcher v0.5.1" />
   <br />
-  <sub><b>Главная:</b> спокойный тёмный интерфейс, выбор сборок Java / Horizon Rust и быстрый запуск</sub>
+  <sub><b>Главная:</b> спокойный тёмный интерфейс с волнами, строкой состояния запуска и быстрым стартом</sub>
 </td>
 <td align="center" width="50%">
   <img src="docs/preview-mods.png" alt="Каталог модов Horizon Rust 26.3 и Modrinth" />
@@ -58,16 +58,16 @@
 
 ---
 
-## ✨ Ключевые возможности v0.5.0
+## ✨ Ключевые возможности v0.5.1
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
 ### 🚀 Двойной движок: Java Edition & Horizon Rust 26.3
-* **Minecraft: Java Edition** — полная поддержка **Vanilla, Fabric, Quilt, NeoForge, Forge** с автоматической загрузкой библиотек, ассетов и **Adoptium JRE** без ручной настройки.
+* **Minecraft: Java Edition** — полная поддержка **Vanilla, Fabric, Quilt, NeoForge, Forge**, автозагрузка **Adoptium JRE**, единый менеджер модов, шейдеров и ресурс-паков Modrinth + строка состояния запуска с фазами и таймером.
 * **Horizon (Rust-клиент 26.3)** — полноценный каталог из **300+ модов, шейдеров, ресурс-паков и датапаков** (`dl.playhorizon.dev`), автосинхронизация WASM-модулей (`Zoom`, `FPS Overlay`, `Keystrokes`) и конфигуратор **HUD & Tweaks**.
-* **Стабильный цикл мира в Horizon** — исправлено зависание окна при создании мира и выходе в главное меню (автоматическая коррекция `framePacing:precise` + системный Win32 watchdog отрисовки без необходимости кликать ЛКМ).
+* **Стабильный запуск и кастомная заставка Skyline** — собственное окно загрузки **SKYLINE LAUNCHER** (`skyline-branding.zip` + `darkMojangStudiosBackground`) во всех версиях Java и Horizon, исправлено зависание/вылет `-805306369` при старте мира и двойная пересборка Vulkan.
 
 </td>
 <td width="50%" valign="top">
@@ -75,7 +75,7 @@
 ### 🔐 Единый профиль, мульти-привязка и OAuth
 * **Мульти-привязка (`linked_accounts`)** — привязывайте несколько способов входа (**Skyline Cloud**, **Ely.by**, **Microsoft / Mojang**, **Оффлайн**) к одному профилю в базе данных Supabase.
 * **Быстрый старт через сторонний вход** — при первом входе через Ely.by или Microsoft не нужно придумывать пароль: открывается модальное окно выбора только уникального **никнейма-тега** для друзей и мультиплеера.
-* **Microsoft / Mojang в 1 клик** — встроенная авторизация через Device Code прямо из интерфейса лаунчера.
+* **Плавная 3D-карусель входа** — плавная смена карточек провайдеров с динамической адаптацией оттенков под выбранный акцент темы лаунчера.
 
 </td>
 </tr>
@@ -90,10 +90,10 @@
 </td>
 <td width="50%" valign="top">
 
-### 🎨 Скины, Antigravity UI и атмосфера
+### 🎨 Скины, Antigravity UI и волны
 * **Отдельная вкладка «Скины»** — онлайн-каталог с поиском, подтягиванием с **Ely.by**, загрузкой своих `.png` и универсальным переключателем модели **Classic (4px) / Slim (3px)** для Java и Horizon Rust.
-* **Спокойный стиль Antigravity** — тёмная матовая палитра (`#0B0D12` / `#141821` / `#7C9CFF`), плавные 3D-анимации карточек аккаунтов, настраиваемое стекло и свой фон.
-* **Атмосферные эффекты** — включаемый/отключаемый **снег** в лаунчере и интерактивный **дым, расходящийся за курсором мыши**.
+* **Спокойный стиль Antigravity** — тёмная матовая палитра (`#0B0D12` / `#141821` / `#7C9CFF`), гармоничные оттенки элементов, настраиваемое стекло и свой фон.
+* **Атмосферные эффекты** — включаемый/отключаемый **снег** в лаунчере и интерактивные многослойные **волны на фоне**, реагирующие на курсор мыши.
 
 </td>
 </tr>
@@ -104,7 +104,7 @@
 ## ⬇️ Установка (Windows 10 / 11 x64)
 
 1. Перейдите в раздел **[Releases](https://github.com/skyl1neeee/skyline-launcher/releases)** этого репозитория.
-2. Скачайте **`SkylineLauncher-Setup-0.5.0.exe`**.
+2. Скачайте **`SkylineLauncher-Setup-0.5.1.exe`**.
 3. Запустите установщик, выберите папку (по умолчанию `%LOCALAPPDATA%\Programs\Skyline Launcher`) и при желании отметьте создание ярлыков на Рабочем столе и в меню «Пуск».
 4. Удалить лаунчер в любой момент можно штатно через **Параметры Windows → Установленные приложения** («Skyline Launcher»).
 
@@ -124,19 +124,20 @@ mc-launcher/
 │   ├── auth.rs               # Оффлайн UUID, Ely.by Yggdrasil + 2FA, Microsoft Device Code
 │   ├── cloud_auth.rs         # Единый профиль Supabase, linked_accounts, друзья и лобби
 │   ├── skins.rs              # Онлайн-база скинов, загрузка .png и Classic/Slim для Java + Horizon
+│   ├── splash.rs             # Кастомное окно загрузки Skyline Launcher (skyline-branding.zip)
 │   ├── minecraft.rs          # Манифесты Mojang/Fabric/Quilt/NeoForge/Forge и запуск JVM
 │   ├── horizon.rs            # Rust Horizon 26.3, каталог dl.playhorizon.dev, WASM и Win32 watchdog
 │   ├── server.rs             # Встроенный запуск локального сервера Java / Horizon для кооператива
 │   ├── coop.rs               # P2P кооператив поверх iroh (QUIC NAT traversal), TCP и UPnP
-│   ├── mods.rs               # Modrinth API, установка/обновление/импорт модов
+│   ├── mods.rs               # Modrinth API, установка/обновление/управление модами и паками
 │   ├── modpacks.rs           # Экспорт .zip и импорт .mrpack / CurseForge / Skyline сборок
 │   └── java.rs               # Поиск системной Java и скачивание Adoptium JRE
 ├── ui/                       # Frontend (React 19 + TypeScript + Framer Motion + Supabase Realtime)
 │   └── src/
 │       ├── hooks/            # useCloudRealtime (WebSocket-статусы лобби и push-уведомления)
 │       ├── pages/            # Home, Profiles, Mods, Skins, PlayTogether, Friends, Accounts, Customize, Logs, Settings
-│       └── components/       # Sidebar, TitleBar, AtmosphericEffects, FirstTimeTagModal, HorizonModsView, SkinViewerCanvas
-├── installer/                # Нативный Win32 GUI установщик (SkylineLauncher-Setup-0.5.0.exe)
+│       └── components/       # LaunchStatusBar, AtmosphericEffects (волны/снег), SwipeCardDeck, HorizonModsView
+├── installer/                # Нативный Win32 GUI установщик (SkylineLauncher-Setup-0.5.1.exe)
 ├── supabase/                 # SQL-миграции (RLS, Realtime publication) и Edge Functions
 └── icons/                    # Иконка приложения icon.ico / icon.png
 ```
@@ -166,7 +167,7 @@ npm --prefix ui run build
 ### 2. Сборка установщика `.exe`
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
-# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.5.0.exe
+# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.5.1.exe
 ```
 
 ### 3. Юнит-тесты
@@ -178,5 +179,5 @@ cargo test --quiet
 ---
 
 <div align="center">
-  <sub>Skyline Launcher v0.5.0 • Rust + Tauri v2 + React + Supabase Realtime + Direct TCP / UPnP / Iroh P2P</sub>
+  <sub>Skyline Launcher v0.5.1 • Rust + Tauri v2 + React + Supabase Realtime + Direct TCP / UPnP / Iroh P2P</sub>
 </div>

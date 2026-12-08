@@ -28,6 +28,8 @@ import type {
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
 import { PixelAvatar } from "../components/PixelAvatar";
+import { LaunchStatusBar } from "../components/LaunchStatusBar";
+import type { LaunchUiStatus } from "../components/LaunchStatusBar";
 
 interface HomePageProps {
   activeInstance: Instance | null;
@@ -40,6 +42,10 @@ interface HomePageProps {
   isLaunching: boolean;
   launchStage: string;
   launchProgress: { label: string; current: number; total: number } | null;
+  launchPercent: number;
+  launchElapsedSec: number;
+  launchStatus: LaunchUiStatus;
+  onDismissLaunchStatus?: () => void;
   tiltEnabled: boolean;
   spotlightEnabled: boolean;
   onLaunch: () => void;
@@ -66,6 +72,10 @@ export function HomePage({
   isLaunching,
   launchStage,
   launchProgress,
+  launchPercent,
+  launchElapsedSec,
+  launchStatus,
+  onDismissLaunchStatus,
   tiltEnabled,
   spotlightEnabled,
   onLaunch,
@@ -81,10 +91,6 @@ export function HomePage({
   onNavigate,
 }: HomePageProps) {
   const enabledModsCount = installedMods.filter((m) => m.enabled).length;
-  const pct =
-    launchProgress && launchProgress.total > 0
-      ? Math.round((launchProgress.current / launchProgress.total) * 100)
-      : null;
 
   const bestJava = javaInstallations[0];
 
@@ -296,11 +302,7 @@ export function HomePage({
                   />
                   <TelemetryBadge
                     icon={<Package size={13} color="var(--accent)" />}
-                    label={
-                      activeInstance.engine === "RustHorizon"
-                        ? "Моды Horizon (.hmod & Extras)"
-                        : `Модов активно: ${enabledModsCount}`
-                    }
+                    label={`Модов активно: ${enabledModsCount}`}
                   />
                   <TelemetryBadge
                     icon={<ShieldCheck size={13} color="#CBD5E1" />}
@@ -318,53 +320,18 @@ export function HomePage({
               {/* Bottom Launch Control Strip */}
               <div style={{ marginTop: 28 }}>
                 {(isLaunching || launchStage) && (
-                  <div
-                    style={{
-                      marginBottom: 14,
-                      padding: "11px 14px",
-                      borderRadius: 14,
-                      background: "rgba(7, 9, 14, 0.78)",
-                      border: "1px solid rgba(var(--accent-rgb), 0.32)",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        fontSize: 12.5,
-                        marginBottom: launchProgress ? 8 : 0,
-                      }}
-                    >
-                      <span style={{ color: "#E2E8F0" }}>
-                        {launchProgress ? launchProgress.label : launchStage}
-                      </span>
-                      {pct !== null && (
-                        <span className="font-mono" style={{ color: "var(--accent)" }}>
-                          {launchProgress?.current}/{launchProgress?.total} ({pct}%)
-                        </span>
-                      )}
-                    </div>
-                    {pct !== null && (
-                      <div
-                        style={{
-                          height: 6,
-                          borderRadius: 999,
-                          background: "rgba(255,255,255,0.08)",
-                          overflow: "hidden",
-                        }}
-                      >
-                        <motion.div
-                          animate={{ width: `${pct}%` }}
-                          transition={{ ease: "easeOut", duration: 0.2 }}
-                          style={{
-                            height: "100%",
-                            background: "linear-gradient(90deg, var(--accent), var(--accent-2))",
-                            borderRadius: 999,
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
+                  <LaunchStatusBar
+                    variant="inline"
+                    isLaunching={isLaunching}
+                    launchStage={launchStage}
+                    launchProgress={launchProgress}
+                    launchPercent={launchPercent}
+                    elapsedSec={launchElapsedSec}
+                    status={launchStatus}
+                    instanceName={activeInstance.name}
+                    onOpenLogs={() => onNavigate("logs")}
+                    onDismiss={onDismissLaunchStatus}
+                  />
                 )}
 
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
@@ -848,13 +815,17 @@ export function HomePage({
             style={{ padding: "5px 12px", fontSize: 12 }}
             onClick={() => onNavigate("mods")}
           >
-            Каталог Modrinth →
+            {activeInstance?.engine === "RustHorizon"
+              ? "Каталог Horizon →"
+              : "Каталог Modrinth →"}
           </button>
         </div>
 
         {installedMods.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-            В этой сборке пока нет модов. Откройте каталог Modrinth и установите Sodium, Iris, JEI или любые другие моды в один клик.
+            {activeInstance?.engine === "RustHorizon"
+              ? "В этой сборке Horizon пока нет активных .hmod модулей. Откройте каталог Horizon и установите Zoom, FPS Counter, шейдеры или любые другие дополнения в один клик."
+              : "В этой сборке пока нет модов. Откройте каталог Modrinth и установите Sodium, Iris, JEI или любые другие моды в один клик."}
           </div>
         ) : (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
