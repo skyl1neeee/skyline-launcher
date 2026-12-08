@@ -136,6 +136,8 @@ export interface HorizonModItem {
   kind: string;
   enabled: boolean;
   size_bytes: number;
+  folder?: string;
+  icon_data_url?: string | null;
 }
 
 export interface HorizonRemoteMod {
@@ -144,7 +146,15 @@ export interface HorizonRemoteMod {
   version: string;
   description: string;
   kind: string;
+  runtime: string;
+  requires_sdk: boolean;
   author: string;
+  categories: string[];
+  tags: string[];
+  file_name: string;
+  size_bytes: number;
+  game_version: string;
+  published: string;
   download_url: string;
 }
 

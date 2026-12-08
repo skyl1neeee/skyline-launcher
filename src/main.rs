@@ -55,8 +55,9 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use horizon::{
     download_and_prepare_horizon, fetch_horizon_releases, get_horizon_mods_state,
     import_horizon_hmod_files, install_remote_hmod, launch_horizon_instance,
-    remove_horizon_hmod, save_horizon_extras, toggle_horizon_hmod, HorizonBuildInfo,
-    HorizonExtrasSettings, HorizonModsState,
+    remove_horizon_hmod, save_horizon_extras, scan_horizon_as_installed_mods,
+    sync_migrated_horizon_mods, toggle_horizon_hmod, HorizonBuildInfo, HorizonExtrasSettings,
+    HorizonModsState,
 };
 use java::{discover_java_installations, download_adoptium_jre};
 use minecraft::{
@@ -1335,6 +1336,10 @@ fn list_installed_mods(
             .map_err(|_| "Ошибка блокировки".to_string())?;
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
+    if inst.engine == GameEngine::RustHorizon {
+        let inst_dir = instance_dir(&data_dir, &inst);
+        return Ok(scan_horizon_as_installed_mods(&inst_dir));
+    }
     let mods_dir = instance_mods_dir(&data_dir, &inst);
     Ok(scan_installed_mods(&mods_dir))
 }
@@ -1818,11 +1823,11 @@ async fn get_horizon_mods(
 }
 
 #[tauri::command]
-fn save_horizon_extras_cmd(
+async fn save_horizon_extras_cmd(
     state: State<'_, AppState>,
     instance_id: String,
     extras: HorizonExtrasSettings,
-) -> Result<HorizonExtrasSettings, String> {
+) -> Result<HorizonModsState, String> {
     let (data_dir, inst) = {
         let cfg = state
             .config
@@ -1832,7 +1837,8 @@ fn save_horizon_extras_cmd(
     };
     let inst_dir = instance_dir(&data_dir, &inst);
     save_horizon_extras(&inst_dir, &extras)?;
-    Ok(extras)
+    sync_migrated_horizon_mods(&state.http, &inst_dir, &extras, None).await;
+    Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
 }
 
 #[tauri::command]
@@ -1905,6 +1911,8 @@ async fn install_horizon_remote_mod(
     instance_id: String,
     mod_id: String,
     download_url: String,
+    kind: Option<String>,
+    file_name: Option<String>,
 ) -> Result<HorizonModsState, String> {
     let (data_dir, inst) = {
         let cfg = state
@@ -1914,7 +1922,15 @@ async fn install_horizon_remote_mod(
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
     let inst_dir = instance_dir(&data_dir, &inst);
-    install_remote_hmod(&state.http, &inst_dir, &mod_id, &download_url).await?;
+    install_remote_hmod(
+        &state.http,
+        &inst_dir,
+        &mod_id,
+        &download_url,
+        kind.as_deref(),
+        file_name.as_deref(),
+    )
+    .await?;
     Ok(get_horizon_mods_state(&state.http, &inst_dir).await)
 }
 

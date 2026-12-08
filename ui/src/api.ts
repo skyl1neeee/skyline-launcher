@@ -991,15 +991,27 @@ export const api = {
   getHorizonMods: (instanceId: string) =>
     invoke<HorizonModsState>("get_horizon_mods", { instanceId }),
   saveHorizonExtras: (instanceId: string, extras: HorizonExtrasSettings) =>
-    invoke<HorizonExtrasSettings>("save_horizon_extras_cmd", { instanceId, extras }),
+    invoke<HorizonModsState>("save_horizon_extras_cmd", { instanceId, extras }),
   toggleHorizonMod: (instanceId: string, modId: string, enabled: boolean) =>
     invoke<HorizonModsState>("toggle_horizon_mod_cmd", { instanceId, modId, enabled }),
   pickAndImportHorizonMods: (instanceId: string) =>
     invoke<HorizonModsState>("pick_and_import_horizon_mods", { instanceId }),
   removeHorizonMod: (instanceId: string, fileName: string, modId: string) =>
     invoke<HorizonModsState>("remove_horizon_mod_cmd", { instanceId, fileName, modId }),
-  installHorizonRemoteMod: (instanceId: string, modId: string, downloadUrl: string) =>
-    invoke<HorizonModsState>("install_horizon_remote_mod", { instanceId, modId, downloadUrl }),
+  installHorizonRemoteMod: (
+    instanceId: string,
+    modId: string,
+    downloadUrl: string,
+    kind?: string,
+    fileName?: string
+  ) =>
+    invoke<HorizonModsState>("install_horizon_remote_mod", {
+      instanceId,
+      modId,
+      downloadUrl,
+      kind,
+      fileName,
+    }),
 
   // Import / Export Minecraft Builds & PC Discovery
   exportInstancePack: (instanceId: string, includeWorlds = false) =>

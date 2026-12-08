@@ -87,6 +87,9 @@ impl Default for HorizonExtrasSettings {
     }
 }
 
+pub const DEFAULT_HORIZON_MOD_INDEX: &str = "https://dl.playhorizon.dev/mods/index.json";
+const DEFAULT_HORIZON_MIRROR_BASE: &str = "https://dl.playhorizon.dev/mods";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizonModItem {
     pub id: String,
@@ -97,6 +100,14 @@ pub struct HorizonModItem {
     pub kind: String,
     pub enabled: bool,
     pub size_bytes: u64,
+    #[serde(default = "default_hmod_folder")]
+    pub folder: String,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+}
+
+fn default_hmod_folder() -> String {
+    "horizon-mods".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +126,23 @@ pub struct HorizonRemoteMod {
     pub version: String,
     pub description: String,
     pub kind: String,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub requires_sdk: bool,
     pub author: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub game_version: String,
+    #[serde(default)]
+    pub published: String,
     pub download_url: String,
 }
 
@@ -819,6 +846,9 @@ pub fn save_horizon_extras(inst_dir: &Path, s: &HorizonExtrasSettings) -> Result
     for (k, v) in pairs {
         existing.insert(k.to_string(), v);
     }
+    existing
+        .entry("zoomKey".to_string())
+        .or_insert_with(|| "key.keyboard.z".to_string());
 
     let mut content = String::new();
     for (k, v) in existing {
@@ -851,40 +881,133 @@ fn save_enabled_hmods_map(inst_dir: &Path, map: &BTreeMap<String, bool>) -> Resu
 }
 
 pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
-    let mods_dir = inst_dir.join("horizon-mods");
     let enabled_map = load_enabled_hmods_map(inst_dir);
     let mut list = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&mods_dir) else {
-        return list;
-    };
 
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if path.is_file() && file_name.ends_with(".hmod") {
+    // 1. Standard Horizon .hmod packages (WASM / Content / Native)
+    let mods_dir = inst_dir.join("horizon-mods");
+    if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if path.is_file() && file_name.to_lowercase().ends_with(".hmod") {
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let (id, name, version, description, kind, icon_data_url) =
+                    parse_hmod_zip_manifest(&path).unwrap_or_else(|| {
+                        let id = file_name.trim_end_matches(".hmod").to_string();
+                        (
+                            id.clone(),
+                            id,
+                            "1.0.0".to_string(),
+                            "Пакет Horizon .hmod".to_string(),
+                            "Content".to_string(),
+                            None,
+                        )
+                    });
+                let enabled = *enabled_map.get(&id).unwrap_or(&false);
+                list.push(HorizonModItem {
+                    id,
+                    file_name,
+                    name,
+                    version,
+                    description,
+                    kind,
+                    enabled,
+                    size_bytes,
+                    folder: "horizon-mods".to_string(),
+                    icon_data_url,
+                });
+            }
+        }
+    }
+
+    // 2. Installed Horizon shaderpacks, resourcepacks & datapacks
+    let extra_folders: [(&str, &str, &str); 3] = [
+        ("shaderpacks", "Shader", "Шейдер Horizon"),
+        ("resourcepacks", "ResourcePack", "Ресурс-пак"),
+        ("datapacks", "Datapack", "Датапак мира"),
+    ];
+    for (folder, kind, default_desc) in extra_folders {
+        let dir = inst_dir.join(folder);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let lower = file_name.to_lowercase();
+            if folder == "resourcepacks" && lower == "skyline-skin.zip" {
+                continue;
+            }
+            if !(lower.ends_with(".hshader") || lower.ends_with(".zip")) {
+                continue;
+            }
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let meta = parse_hmod_zip_manifest(&path).unwrap_or_else(|| {
-                let id = file_name.trim_end_matches(".hmod").to_string();
-                (id.clone(), id, "1.0.0".to_string(), "Пакет Horizon .hmod".to_string(), "content".to_string())
-            });
-            let enabled = *enabled_map.get(&meta.0).unwrap_or(&false);
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+                .to_string();
+            let id = format!("{folder}:{stem}");
             list.push(HorizonModItem {
-                id: meta.0,
+                id,
                 file_name,
-                name: meta.1,
-                version: meta.2,
-                description: meta.3,
-                kind: meta.4,
-                enabled,
+                name: stem,
+                version: "26.3".to_string(),
+                description: default_desc.to_string(),
+                kind: kind.to_string(),
+                enabled: true,
                 size_bytes,
+                folder: folder.to_string(),
+                icon_data_url: None,
             });
         }
     }
+
     list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     list
 }
 
-fn parse_hmod_zip_manifest(path: &Path) -> Option<(String, String, String, String, String)> {
+pub fn scan_horizon_as_installed_mods(inst_dir: &Path) -> Vec<crate::models::InstalledMod> {
+    scan_horizon_hmods(inst_dir)
+        .into_iter()
+        .map(|m| crate::models::InstalledMod {
+            file_name: m.file_name.clone(),
+            file_path: inst_dir.join(&m.folder).join(&m.file_name),
+            enabled: m.enabled,
+            name: m.name,
+            version: m.version,
+            mod_id: m.id,
+            description: m.description,
+            loader_hint: m.kind,
+            size_bytes: m.size_bytes,
+            modrinth_project_id: None,
+            modrinth_version_id: None,
+        })
+        .collect()
+}
+
+fn extract_hmod_icon_data_url(zip: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
+    let mut f = zip.by_name("icon.png").ok()?;
+    if f.size() > 128 * 1024 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
+fn parse_hmod_zip_manifest(
+    path: &Path,
+) -> Option<(String, String, String, String, String, Option<String>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let txt = {
@@ -926,7 +1049,8 @@ fn parse_hmod_zip_manifest(path: &Path) -> Option<(String, String, String, Strin
     } else {
         "Content".to_string()
     };
-    Some((id, name, version, desc, kind))
+    let icon = extract_hmod_icon_data_url(&mut zip);
+    Some((id, name, version, desc, kind, icon))
 }
 
 pub fn toggle_horizon_hmod(inst_dir: &Path, mod_id: &str, enabled: bool) -> Result<(), String> {
@@ -960,13 +1084,187 @@ pub fn import_horizon_hmod_files(inst_dir: &Path, files: &[PathBuf]) -> Result<u
 }
 
 pub fn remove_horizon_hmod(inst_dir: &Path, file_name: &str, mod_id: &str) -> Result<(), String> {
-    let path = inst_dir.join("horizon-mods").join(file_name);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    for folder in ["horizon-mods", "shaderpacks", "resourcepacks", "datapacks"] {
+        let candidate = inst_dir.join(folder).join(file_name);
+        if candidate.is_file() {
+            std::fs::remove_file(&candidate).map_err(|e| e.to_string())?;
+        }
     }
     let mut map = load_enabled_hmods_map(inst_dir);
     map.remove(mod_id);
     save_enabled_hmods_map(inst_dir, &map)
+}
+
+pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> {
+    let mirror_base = v
+        .get("mirror_base")
+        .and_then(|x| x.as_str())
+        .unwrap_or(DEFAULT_HORIZON_MIRROR_BASE)
+        .trim_end_matches('/');
+
+    let mut out = Vec::new();
+    let Some(arr) = v
+        .get("mods")
+        .and_then(|m| m.as_array())
+        .or_else(|| v.as_array())
+    else {
+        return out;
+    };
+
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let kind = item
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("mod")
+            .to_string();
+        let file_name = item
+            .get("file")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}.hmod", sanitize_slug(&id)));
+
+        let download_url = item
+            .get("url")
+            .or_else(|| item.get("download_url"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{mirror_base}/files/{file_name}"));
+
+        let author = item
+            .get("authors")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("author")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Horizon Community".to_string());
+
+        let description = item
+            .get("summary")
+            .or_else(|| item.get("description"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let runtime = item
+            .get("runtime")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| match kind.as_str() {
+                "native-mod" => "native".to_string(),
+                "shader" | "shaderpack" => "shader".to_string(),
+                "resourcepack" => "resourcepack".to_string(),
+                "datapack" => "datapack".to_string(),
+                _ => "content".to_string(),
+            });
+
+        let requires_sdk = item
+            .get("requires_sdk")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(runtime == "native" || kind == "native-mod");
+
+        let categories = item
+            .get("categories")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tags = item
+            .get("tags")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        out.push(HorizonRemoteMod {
+            id: id.clone(),
+            name: item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&id)
+                .to_string(),
+            version: item
+                .get("version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("1.0")
+                .to_string(),
+            description,
+            kind,
+            runtime,
+            requires_sdk,
+            author,
+            categories,
+            tags,
+            file_name,
+            size_bytes: item.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            game_version: item
+                .get("game")
+                .and_then(|x| x.as_str())
+                .unwrap_or("26.3")
+                .to_string(),
+            published: item
+                .get("published")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            download_url,
+        });
+    }
+
+    // Sort runnable mods (non-SDK) first, then alphabetically
+    out.sort_by(|a, b| {
+        a.requires_sdk
+            .cmp(&b.requires_sdk)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+pub async fn fetch_horizon_mod_index(client: &Client) -> Result<Vec<HorizonRemoteMod>, String> {
+    let index_url = std::env::var("HORIZON_MOD_INDEX")
+        .unwrap_or_else(|_| DEFAULT_HORIZON_MOD_INDEX.to_string());
+    let resp = client
+        .get(&index_url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось загрузить каталог Horizon: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Каталог Horizon вернул HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка разбора индекса модов Horizon: {e}"))?;
+    Ok(parse_horizon_index_json(&v))
 }
 
 pub async fn get_horizon_mods_state(
@@ -976,44 +1274,21 @@ pub async fn get_horizon_mods_state(
     let extras = load_horizon_extras(inst_dir);
     let hmods = scan_horizon_hmods(inst_dir);
 
-    let index_url = std::env::var("HORIZON_MOD_INDEX")
-        .unwrap_or_else(|_| "https://horizon-rust.github.io/horizon-mods/index.json".to_string());
-
-    let mut remote_mods = Vec::new();
-    let mut registry_online = false;
-    let mut registry_note =
-        "Включите встроенные Rust-моды Horizon ниже, установите ресурс-паки/шейдеры или импортируйте .hmod файлы.".to_string();
-
-    if let Ok(resp) = client.get(&index_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<serde_json::Value>().await {
-                registry_online = true;
-                registry_note = "Подключён онлайн-реестр Horizon (.hmod).".to_string();
-                if let Some(arr) = v.get("mods").and_then(|m| m.as_array()).or_else(|| v.as_array()) {
-                    for item in arr {
-                        let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let download_url = item
-                            .get("url")
-                            .or_else(|| item.get("download_url"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !id.is_empty() && !download_url.is_empty() {
-                            remote_mods.push(HorizonRemoteMod {
-                                id: id.clone(),
-                                name: item.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string(),
-                                version: item.get("version").and_then(|x| x.as_str()).unwrap_or("1.0").to_string(),
-                                description: item.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                                kind: item.get("kind").and_then(|x| x.as_str()).unwrap_or("content").to_string(),
-                                author: item.get("author").and_then(|x| x.as_str()).unwrap_or("Horizon Community").to_string(),
-                                download_url,
-                            });
-                        }
-                    }
-                }
-            }
+    let (registry_online, registry_note, remote_mods) = match fetch_horizon_mod_index(client).await {
+        Ok(mods) => {
+            let runnable_cnt = mods.iter().filter(|m| !m.requires_sdk).count();
+            let note = format!(
+                "Подключён каталог playhorizon.dev: {} модов ({runnable_cnt} готовы сразу без SDK).",
+                mods.len()
+            );
+            (true, note, mods)
         }
-    }
+        Err(err) => (
+            false,
+            format!("Не удалось подключиться к каталогу Horizon: {err}"),
+            Vec::new(),
+        ),
+    };
 
     HorizonModsState {
         extras,
@@ -1024,32 +1299,157 @@ pub async fn get_horizon_mods_state(
     }
 }
 
+fn target_folder_for_horizon_mod(kind: Option<&str>, file_name: &str) -> &'static str {
+    let k = kind.unwrap_or("").to_lowercase();
+    let lower = file_name.to_lowercase();
+    if k == "shader" || k == "shaderpack" || lower.ends_with(".hshader") {
+        "shaderpacks"
+    } else if k == "resourcepack" {
+        "resourcepacks"
+    } else if k == "datapack" {
+        "datapacks"
+    } else {
+        "horizon-mods"
+    }
+}
+
 pub async fn install_remote_hmod(
     client: &Client,
     inst_dir: &Path,
     mod_id: &str,
     url: &str,
+    kind: Option<&str>,
+    explicit_file_name: Option<&str>,
 ) -> Result<(), String> {
     let bytes = client
         .get(url)
+        .timeout(std::time::Duration::from_secs(45))
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Ошибка скачивания мода: {e}"))?
         .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Сервер модов вернул ошибку: {e}"))?
         .bytes()
         .await
-        .map_err(|e| e.to_string())?;
-    let mods_dir = inst_dir.join("horizon-mods");
-    tokio::fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Ошибка чтения файла мода: {e}"))?;
+
+    let derived_from_url = url
+        .split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .filter(|s| !s.is_empty());
+
+    let raw_name = explicit_file_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(derived_from_url)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}.hmod", sanitize_slug(mod_id)));
+
+    let file_name = Path::new(&raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&raw_name)
+        .to_string();
+
+    let folder = target_folder_for_horizon_mod(kind, &file_name);
+    let target_dir = inst_dir.join(folder);
+    tokio::fs::create_dir_all(&target_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let file_name = format!("{}.hmod", sanitize_slug(mod_id));
-    tokio::fs::write(mods_dir.join(file_name), &bytes)
+
+    if folder == "horizon-mods" {
+        // Remove previous copies of the same mod id before saving new file
+        for existing in scan_horizon_hmods(inst_dir) {
+            if existing.folder == "horizon-mods"
+                && existing.id == mod_id
+                && existing.file_name != file_name
+            {
+                let _ = std::fs::remove_file(target_dir.join(&existing.file_name));
+            }
+        }
+    }
+
+    let dst = target_dir.join(&file_name);
+    tokio::fs::write(&dst, &bytes)
         .await
         .map_err(|e| e.to_string())?;
-    toggle_horizon_hmod(inst_dir, mod_id, true)?;
+
+    if folder == "horizon-mods" {
+        let actual_id = parse_hmod_zip_manifest(&dst)
+            .map(|m| m.0)
+            .unwrap_or_else(|| mod_id.to_string());
+        toggle_horizon_hmod(inst_dir, &actual_id, true)?;
+    }
     Ok(())
+}
+
+/// Ensures WASM mods that Horizon 26.3 moved from horizon-extras (`zoom`, `fps_overlay`, `keystrokes`)
+/// are downloaded and enabled in `horizon-mods.txt` when their Extras toggle is ON.
+pub async fn sync_migrated_horizon_mods(
+    client: &Client,
+    inst_dir: &Path,
+    extras: &HorizonExtrasSettings,
+    tx: Option<&Sender<LaunchProgress>>,
+) {
+    let wanted = [
+        ("zoom", extras.zoom),
+        ("fps_overlay", extras.fps),
+        ("keystrokes", extras.keystrokes),
+    ];
+
+    let existing = scan_horizon_hmods(inst_dir);
+    let mut missing_needed = false;
+
+    for (id, enabled) in wanted {
+        let installed = existing
+            .iter()
+            .find(|m| m.folder == "horizon-mods" && m.id == id);
+        if let Some(item) = installed {
+            if item.enabled != enabled {
+                let _ = toggle_horizon_hmod(inst_dir, id, enabled);
+            }
+        } else if enabled {
+            missing_needed = true;
+        }
+    }
+
+    if !missing_needed {
+        return;
+    }
+
+    let Ok(remote) = fetch_horizon_mod_index(client).await else {
+        return;
+    };
+
+    for (id, enabled) in wanted {
+        if !enabled {
+            continue;
+        }
+        let already = existing
+            .iter()
+            .any(|m| m.folder == "horizon-mods" && m.id == id);
+        if already {
+            continue;
+        }
+        if let Some(rm) = remote.iter().find(|m| m.id == id) {
+            if let Some(t) = tx {
+                let _ = t.send(LaunchProgress::Log(format!(
+                    "[Horizon] Установка встроенного модуля {} ({})...",
+                    rm.name, rm.file_name
+                )));
+            }
+            let _ = install_remote_hmod(
+                client,
+                inst_dir,
+                &rm.id,
+                &rm.download_url,
+                Some(&rm.kind),
+                Some(&rm.file_name),
+            )
+            .await;
+        }
+    }
 }
 
 /// Launches Horizon (Rust Minecraft) cleanly inside `instance` working folder with prepared resources.
@@ -1175,6 +1575,10 @@ pub async fn launch_horizon_instance(
         }
     };
 
+    // Ensure migrated WASM mods (zoom, fps_overlay, keystrokes) are installed & enabled per horizon-extras
+    let extras = load_horizon_extras(&inst_dir);
+    sync_migrated_horizon_mods(client, &inst_dir, &extras, Some(&tx)).await;
+
     // Write player name & apply custom/remote skin into Horizon's prepared player textures + pack
     crate::skins::prepare_skin_for_launch(
         client,
@@ -1207,6 +1611,7 @@ pub async fn launch_horizon_instance(
         tokio::task::spawn_blocking(move || -> Result<(std::process::ExitStatus, String), String> {
             let mut cmd = std::process::Command::new(&client_exe);
             cmd.current_dir(&inst_clone)
+                .env("HORIZON_MOD_INDEX", DEFAULT_HORIZON_MOD_INDEX)
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1310,6 +1715,67 @@ mod tests {
         assert!(loaded.minimap);
         assert_eq!(loaded.minimap_shape, "round");
         assert_eq!(loaded.zoom_level, 8);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_live_horizon_index_and_scans_multifolder_mods() {
+        let sample = serde_json::json!({
+            "mirror_base": "https://dl.playhorizon.dev/mods",
+            "mods": [
+                {
+                    "id": "zoom",
+                    "name": "Zoom",
+                    "kind": "mod",
+                    "summary": "Hold Z to zoom",
+                    "authors": ["Horizon"],
+                    "categories": ["utility"],
+                    "tags": ["zoom", "camera"],
+                    "version": "3.0.3",
+                    "published": "2026-11-19",
+                    "game": "26.3",
+                    "file": "zoom-3.0.3.hmod",
+                    "runtime": "wasm",
+                    "requires_sdk": false,
+                    "size": 2880581
+                },
+                {
+                    "id": "skins_3d",
+                    "name": "3D Skins",
+                    "kind": "native-mod",
+                    "summary": "Real 3D pixels",
+                    "authors": ["_idom_"],
+                    "version": "2.0.1",
+                    "file": "skins_3d-2.0.1.hmod",
+                    "runtime": "native",
+                    "requires_sdk": true,
+                    "size": 16512
+                }
+            ]
+        });
+
+        let parsed = parse_horizon_index_json(&sample);
+        assert_eq!(parsed.len(), 2);
+        // Non-SDK runnable mod sorted first
+        assert_eq!(parsed[0].id, "zoom");
+        assert!(!parsed[0].requires_sdk);
+        assert_eq!(parsed[0].download_url, "https://dl.playhorizon.dev/mods/files/zoom-3.0.3.hmod");
+        assert_eq!(parsed[0].author, "Horizon");
+        assert_eq!(parsed[1].id, "skins_3d");
+        assert!(parsed[1].requires_sdk);
+
+        let tmp = std::env::temp_dir().join(format!("skyline-hscan-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(tmp.join("shaderpacks")).unwrap();
+        std::fs::create_dir_all(tmp.join("resourcepacks")).unwrap();
+        std::fs::write(tmp.join("shaderpacks").join("daybreak.hshader"), b"test").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("skyline-skin.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("custom-pack.zip"), b"keep").unwrap();
+
+        let scanned = scan_horizon_hmods(&tmp);
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned.iter().any(|m| m.folder == "shaderpacks" && m.name == "daybreak"));
+        assert!(scanned.iter().any(|m| m.folder == "resourcepacks" && m.name == "custom-pack"));
+        assert!(!scanned.iter().any(|m| m.file_name == "skyline-skin.zip"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

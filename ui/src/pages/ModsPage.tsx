@@ -189,7 +189,10 @@ export function ModsPage({
   if (activeInstance?.engine === "RustHorizon") {
     return (
       <HorizonModsView
+        instances={instances}
         activeInstance={activeInstance}
+        onSelectInstance={onSelectInstance}
+        onModsUpdated={onModsUpdated}
         onNotify={(msg) => onToast(msg, false)}
         onGoProfiles={onGoProfiles ?? (() => {})}
       />
@@ -259,7 +262,7 @@ export function ModsPage({
                   borderRadius: 9,
                   border: "none",
                   background: "transparent",
-                  color: active ? "#06150D" : "var(--text-secondary)",
+                  color: active ? "var(--btn-accent-fg, #FFFFFF)" : "var(--text-secondary)",
                   fontWeight: 600,
                   fontSize: 13,
                 }}
