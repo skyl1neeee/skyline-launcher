@@ -918,6 +918,7 @@ pub async fn prepare_and_launch(
         .args(&plan.jvm_args)
         .arg(&plan.main_class)
         .args(&plan.game_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

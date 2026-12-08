@@ -9,7 +9,9 @@ use std::io::BufRead;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -647,6 +649,7 @@ pub async fn prepare_horizon_resources_if_needed(
             .arg(&mc_dir)
             .arg("--root")
             .arg(&root)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1452,6 +1455,95 @@ pub async fn sync_migrated_horizon_mods(
     }
 }
 
+/// Ensures Horizon's graphics config does not stall winit redraws between world transitions.
+pub fn ensure_horizon_graphics_responsive(inst_dir: &Path) {
+    let path = inst_dir.join("horizon-graphics.txt");
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in txt.lines() {
+        if line.trim() == "framePacing:efficient" {
+            lines.push("framePacing:precise".to_string());
+            changed = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if changed {
+        let mut out = lines.join("\n");
+        if txt.ends_with('\n') {
+            out.push('\n');
+        }
+        let _ = std::fs::write(&path, out);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_wakeup {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    type Hwnd = *mut c_void;
+    type Bool = i32;
+
+    const WM_NULL: u32 = 0x0000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            lparam: isize,
+        ) -> Bool;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn InvalidateRect(hwnd: Hwnd, lp_rect: *const c_void, b_erase: Bool) -> Bool;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
+    }
+
+    struct EnumState {
+        target_pid: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+        unsafe {
+            let state = &*(lparam as *const EnumState);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == state.target_pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+            1
+        }
+    }
+
+    /// Periodically nudges Horizon's visible window message loop with WM_NULL + non-erasing
+    /// InvalidateRect so winit does not remain asleep after background world create/save work.
+    pub fn spawn_horizon_redraw_watchdog(
+        pid: u32,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let state = EnumState { target_pid: pid };
+            let ptr = (&state as *const EnumState) as isize;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                unsafe {
+                    let _ = EnumWindows(enum_proc, ptr);
+                }
+            }
+        })
+    }
+}
+
 /// Launches Horizon (Rust Minecraft) cleanly inside `instance` working folder with prepared resources.
 fn build_horizon_client_args(res_path: &Path, instance: &Instance, account: &Account) -> Vec<String> {
     let mut args = vec![
@@ -1542,6 +1634,7 @@ pub async fn launch_horizon_instance(
             let _ = std::fs::copy(&src, &dst);
         }
     }
+    ensure_horizon_graphics_responsive(&inst_dir);
 
     // Find prepared resources folder
     let mc_ver = &instance.mc_version;
@@ -1613,6 +1706,7 @@ pub async fn launch_horizon_instance(
             cmd.current_dir(&inst_clone)
                 .env("HORIZON_MOD_INDEX", DEFAULT_HORIZON_MOD_INDEX)
                 .args(&args)
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
@@ -1623,6 +1717,14 @@ pub async fn launch_horizon_instance(
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
             let _ = tx_clone.send(LaunchProgress::Started);
+            let watchdog_stop = Arc::new(AtomicBool::new(false));
+            #[cfg(target_os = "windows")]
+            let watchdog_h = Some(win_wakeup::spawn_horizon_redraw_watchdog(
+                child.id(),
+                watchdog_stop.clone(),
+            ));
+            #[cfg(not(target_os = "windows"))]
+            let watchdog_h: Option<std::thread::JoinHandle<()>> = None;
             let recent_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
             let out_h = child.stdout.take().map(|out| {
@@ -1662,6 +1764,10 @@ pub async fn launch_horizon_instance(
             let st = child
                 .wait()
                 .map_err(|e| format!("Ошибка процесса Horizon: {e}"))?;
+            watchdog_stop.store(true, Ordering::Relaxed);
+            if let Some(h) = watchdog_h {
+                let _ = h.join();
+            }
             if let Some(h) = out_h {
                 let _ = h.join();
             }
@@ -1699,6 +1805,34 @@ fn _verify_sha1(path: &Path, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixes_efficient_frame_pacing_without_touching_other_keys() {
+        let tmp = std::env::temp_dir().join(format!("skyline-hg-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("horizon-graphics.txt");
+        std::fs::write(
+            &path,
+            "presentMode:auto\nframePacing:efficient\ntargetFps:60\n",
+        )
+        .unwrap();
+        ensure_horizon_graphics_responsive(&tmp);
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated, "presentMode:auto\nframePacing:precise\ntargetFps:60\n");
+
+        let off_tmp = std::env::temp_dir().join(format!("skyline-hgoff-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&off_tmp).unwrap();
+        let off_path = off_tmp.join("horizon-graphics.txt");
+        std::fs::write(&off_path, "presentMode:auto\nframePacing:off\ntargetFps:60\n").unwrap();
+        ensure_horizon_graphics_responsive(&off_tmp);
+        assert_eq!(
+            std::fs::read_to_string(&off_path).unwrap(),
+            "presentMode:auto\nframePacing:off\ntargetFps:60\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&off_tmp);
+    }
 
     #[test]
     fn extras_roundtrip_preserves_settings() {

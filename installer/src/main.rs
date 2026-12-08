@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 static PAYLOAD_ZIP: &[u8] = include_bytes!("../../dist/payload.zip");
 
-const APP_VERSION: &str = "0.4.0";
+const APP_VERSION: &str = "0.5.0";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const IDC_PATH_EDIT: isize = 101;
@@ -48,10 +48,10 @@ const IDC_CANCEL_BTN: isize = 108;
 const WM_APP_PROGRESS: u32 = WM_APP + 1;
 const WM_APP_DONE: u32 = WM_APP + 2;
 
-const COL_BG_DARK: COLORREF = 0x00160E0A; // #0A0E16
-const COL_SURFACE: COLORREF = 0x00241812; // #121824
-const COL_BORDER: COLORREF = 0x00342A21; // #212A34
-const COL_LIME: COLORREF = 0x0012FFA3; // #A3FF12
+const COL_BG_DARK: COLORREF = 0x00120D0B; // #0B0D12
+const COL_SURFACE: COLORREF = 0x00211814; // #141821
+const COL_BORDER: COLORREF = 0x00322722; // #222732
+const COL_ACCENT: COLORREF = 0x00FF9C7C; // #7C9CFF
 const COL_TEXT_LIGHT: COLORREF = 0x00FAF4EE; // #EEF4FA
 const COL_TEXT_MUTED: COLORREF = 0x00B8A89A; // #9AA8B8
 
@@ -880,19 +880,19 @@ unsafe fn wnd_proc_inner(
             };
             FillRect(hdc, &header, surface_brush);
 
-            let lime_brush = CreateSolidBrush(COL_LIME);
+            let accent_brush = CreateSolidBrush(COL_ACCENT);
             let stripe = RECT {
                 left: 0,
                 top: 0,
                 right: 540,
                 bottom: 4,
             };
-            FillRect(hdc, &stripe, lime_brush);
+            FillRect(hdc, &stripe, accent_brush);
 
             SetBkMode(hdc, TRANSPARENT as i32);
 
             let prev_font = SelectObject(hdc, font_title as *mut c_void);
-            SetTextColor(hdc, COL_LIME);
+            SetTextColor(hdc, COL_ACCENT);
             let mut title_rc = RECT {
                 left: 24,
                 top: 16,
@@ -952,10 +952,10 @@ unsafe fn wnd_proc_inner(
                     right: 25 + fill_w,
                     bottom: 297,
                 };
-                FillRect(hdc, &fill_rc, lime_brush);
+                FillRect(hdc, &fill_rc, accent_brush);
             }
 
-            DeleteObject(lime_brush as *mut c_void);
+            DeleteObject(accent_brush as *mut c_void);
             DeleteObject(border_brush as *mut c_void);
 
             EndPaint(hwnd, &ps);

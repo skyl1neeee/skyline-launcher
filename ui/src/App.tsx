@@ -55,6 +55,36 @@ interface ToastMsg {
   isError: boolean;
 }
 
+const PREVIEW_TABS: readonly NavTab[] = [
+  "home",
+  "profiles",
+  "mods",
+  "skins",
+  "play_together",
+  "friends",
+  "accounts",
+  "customize",
+  "logs",
+  "settings",
+];
+
+function isBrowserShotMode(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    !isTauriRuntime() &&
+    new URLSearchParams(window.location.search).get("shot") === "1"
+  );
+}
+
+function getInitialPreviewTab(): NavTab {
+  if (typeof window === "undefined" || isTauriRuntime()) return "home";
+  const tab = new URLSearchParams(window.location.search).get("tab");
+  if (tab && (PREVIEW_TABS as readonly string[]).includes(tab)) {
+    return tab as NavTab;
+  }
+  return "home";
+}
+
 function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "").trim();
   const full =
@@ -207,7 +237,8 @@ export function App() {
   });
   const [installedMods, setInstalledMods] = useState<InstalledMod[]>([]);
 
-  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [activeTab, setActiveTab] = useState<NavTab>(() => getInitialPreviewTab());
+  const [cloudAuthChecked, setCloudAuthChecked] = useState(false);
   const [isLaunching, setIsLaunching] = useState(false);
   const [launchStage, setLaunchStage] = useState("");
   const [launchProgress, setLaunchProgress] = useState<{
@@ -384,6 +415,7 @@ export function App() {
   const isDbAuthenticated = activeHasCloudSession && !cloudFriends.requires_cloud_auth;
 
   const refreshCloudFriends = useCallback(async () => {
+    if (!config) return;
     if (!activeHasCloudSession) {
       setCloudFriends({
         requires_cloud_auth: true,
@@ -393,6 +425,7 @@ export function App() {
         outgoing: [],
         message: null,
       });
+      setCloudAuthChecked(true);
       return;
     }
     try {
@@ -400,8 +433,10 @@ export function App() {
       setCloudFriends(next);
     } catch {
       // Keep current snapshot on transient offline error
+    } finally {
+      setCloudAuthChecked(true);
     }
-  }, [activeHasCloudSession, activeAccount?.id, activeAccount?.remote_user_id]);
+  }, [config, activeHasCloudSession, activeAccount?.id, activeAccount?.remote_user_id]);
 
   useEffect(() => {
     refreshCloudFriends();
@@ -415,10 +450,10 @@ export function App() {
   }, [refreshCloudFriends, activeHasCloudSession, activeTab]);
 
   useEffect(() => {
-    if (!isDbAuthenticated && activeTab === "play_together") {
+    if (config && cloudAuthChecked && !isDbAuthenticated && activeTab === "play_together") {
       setActiveTab("home");
     }
-  }, [isDbAuthenticated, activeTab]);
+  }, [config, cloudAuthChecked, isDbAuthenticated, activeTab]);
 
   useCloudRealtime({
     enabled: isDbAuthenticated,
@@ -779,8 +814,13 @@ export function App() {
     );
   }
 
+  const isBrowserShot = isBrowserShotMode();
+
   return (
-    <MotionConfig reducedMotion={config.reduced_motion ? "always" : "user"}>
+    <MotionConfig
+      reducedMotion={config.reduced_motion || isBrowserShot ? "always" : "user"}
+      transition={isBrowserShot ? { duration: 0 } : undefined}
+    >
       <BackdropCanvas
         theme={activeTheme}
         customBgDataUrl={customBgDataUrl}
@@ -842,13 +882,17 @@ export function App() {
               flexDirection: "column",
             }}
           >
-            <AnimatePresence mode="wait">
+            <AnimatePresence initial={!isBrowserShot} mode="wait">
               <motion.div
                 key={activeTab}
-                initial={{ opacity: 0, y: 6 }}
+                initial={isBrowserShot ? false : { opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                transition={
+                  isBrowserShot
+                    ? { duration: 0 }
+                    : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
+                }
                 style={{
                   flex: 1,
                   minHeight: 0,

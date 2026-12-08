@@ -1,89 +1,99 @@
 <div align="center">
 
-<img src="ui/src/assets/skyline-icon.png" alt="Skyline Launcher Logo" width="128" />
+# ✦ SKYLINE LAUNCHER
 
-# ⚡ SKYLINE LAUNCHER
+**Нативный лаунчер нового поколения для Minecraft (Java Edition + Rust Horizon 26.3) в спокойном матовом стиле Antigravity с единым профилем Supabase, мульти-привязкой аккаунтов, живыми статусами друзей и низкопинговым кооперативом.**
 
-**Нативный игровой лаунчер для Minecraft с двойным движком (Java Edition + Rust Horizon), встроенным P2P-кооперативом без Radmin/Hamachi, облачными аккаунтами Supabase и кислотно-лаймовым интерфейсом.**
-
-[![Release v0.3.5](https://img.shields.io/badge/Release-v0.3.5-A3FF12?style=for-the-badge&labelColor=121824)](https://sourcecraft.dev/leha-kulakov-10/skyline-launcher/releases)
-![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-A3FF12?style=for-the-badge&logo=windows&logoColor=0A0E16&labelColor=121824)
-![Core](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-A3FF12?style=for-the-badge&logo=rust&logoColor=0A0E16&labelColor=121824)
-![Frontend](https://img.shields.io/badge/UI-React%20%2B%20TypeScript-38BDF8?style=for-the-badge&logo=react&logoColor=0A0E16&labelColor=121824)
-![Cloud](https://img.shields.io/badge/Cloud-Supabase%20Auth%20%2B%20DB-3ECF8E?style=for-the-badge&logo=supabase&logoColor=0A0E16&labelColor=121824)
-![P2P](https://img.shields.io/badge/Co--op-Iroh%20P2P%20%2B%20UPnP-A3FF12?style=for-the-badge&labelColor=121824)
+[![Release v0.5.0](https://img.shields.io/badge/Release-v0.5.0-7C9CFF?style=for-the-badge&labelColor=141821)](https://github.com/skyl1neeee/skyline-launcher/releases)
+![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-7C9CFF?style=for-the-badge&logo=windows&logoColor=0B0D12&labelColor=141821)
+![Core](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-5B7CFA?style=for-the-badge&logo=rust&logoColor=FFFFFF&labelColor=141821)
+![Frontend](https://img.shields.io/badge/UI-React%2019%20%2B%20TypeScript-38BDF8?style=for-the-badge&logo=react&logoColor=0B0D12&labelColor=141821)
+![Cloud](https://img.shields.io/badge/Cloud-Supabase%20Realtime-3ECF8E?style=for-the-badge&logo=supabase&logoColor=0B0D12&labelColor=141821)
+![P2P](https://img.shields.io/badge/Multiplayer-Direct%20TCP%20%2B%20UPnP%20%2B%20Iroh-7C9CFF?style=for-the-badge&labelColor=141821)
 
 </div>
 
 ---
 
-## 📸 Интерфейс и установщик
+## 📸 Интерфейс v0.5.0 (Antigravity UI)
 
 <table>
 <tr>
 <td align="center" width="50%">
-  <img src="docs/preview-home.png" alt="Главный экран Skyline Launcher" />
+  <img src="docs/preview-home.png" alt="Главный экран Skyline Launcher v0.5.0" />
   <br />
-  <sub><b>Главная:</b> выбор сборок Java / Rust Horizon, профиль и быстрый запуск</sub>
+  <sub><b>Главная:</b> спокойный тёмный интерфейс, выбор сборок Java / Horizon Rust и быстрый запуск</sub>
 </td>
 <td align="center" width="50%">
-  <img src="docs/preview-accounts.png" alt="Вкладка Аккаунты и Skyline Cloud" />
+  <img src="docs/preview-mods.png" alt="Каталог модов Horizon Rust 26.3 и Modrinth" />
   <br />
-  <sub><b>Аккаунты:</b> регистрация и вход через Supabase БД, своя аватарка, Оффлайн и Ely.by</sub>
+  <sub><b>Каталог модов:</b> 300+ модов, шейдеров и WASM-модулей Horizon Rust + Modrinth для Java</sub>
 </td>
 </tr>
 <tr>
 <td align="center" width="50%">
-  <img src="docs/preview-friends.png" alt="Друзья и P2P-кооператив Skyline Launcher" />
+  <img src="docs/preview-skins.png" alt="Менеджер и онлайн-база скинов" />
   <br />
-  <sub><b>Друзья и P2P:</b> заявки в друзья через Supabase БД и комнаты без Radmin/Hamachi</sub>
+  <sub><b>Скины:</b> отдельная онлайн-база, загрузка .png и универсальный переключатель Classic / Slim</sub>
 </td>
 <td align="center" width="50%">
-  <img src="docs/preview-installer.png" alt="Установщик Skyline Launcher Setup" width="440" />
+  <img src="docs/preview-friends.png" alt="Социальная вкладка Друзья с Supabase Realtime" />
   <br />
-  <sub><b>Нативный установщик для Windows:</b> сжатый пакет (~16.3 МБ) с ярлыками и деинсталляцией</sub>
+  <sub><b>Друзья (Realtime):</b> поиск по тегу в БД, заявки и мгновенное подключение к хосту друга в 1 клик</sub>
+</td>
+</tr>
+<tr>
+<td align="center" width="50%">
+  <img src="docs/preview-play-together.png" alt="Вкладка Играть вместе — сервер и прямое подключение" />
+  <br />
+  <sub><b>Играть вместе:</b> запуск собственного сервера Java/Horizon с уведомлением друзей и вход по IP / коду</sub>
+</td>
+<td align="center" width="50%">
+  <img src="docs/preview-accounts.png" alt="Мульти-привязка аккаунтов к единому профилю" />
+  <br />
+  <sub><b>Аккаунты:</b> единый профиль БД, мульти-привязка Ely.by / Skyline Cloud / Microsoft / Оффлайн</sub>
 </td>
 </tr>
 </table>
 
 ---
 
-## ✨ Ключевые возможности
+## ✨ Ключевые возможности v0.5.0
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 🚀 Двойной движок: Java & Rust Horizon
-* **Minecraft: Java Edition** — полная поддержка **Vanilla, Fabric, Quilt, NeoForge, Forge** и любых версий с автоматической загрузкой библиотек, ассетов и **Adoptium JRE** в один клик.
-* **Horizon (Rust-клиент)** — нативная сборка на движке Horizon (Stable / Beta / Alpha), загрузка релизов и встроенный конфигуратор **HUD & Tweaks** (`Fullbright`, `Zoom`, `FPS`, `Keystrokes`, `Minimap`, `AutoReconnect`) + поддержка **Wasm / Lua / `.hmod`** модов.
+### 🚀 Двойной движок: Java Edition & Horizon Rust 26.3
+* **Minecraft: Java Edition** — полная поддержка **Vanilla, Fabric, Quilt, NeoForge, Forge** с автоматической загрузкой библиотек, ассетов и **Adoptium JRE** без ручной настройки.
+* **Horizon (Rust-клиент 26.3)** — полноценный каталог из **300+ модов, шейдеров, ресурс-паков и датапаков** (`dl.playhorizon.dev`), автосинхронизация WASM-модулей (`Zoom`, `FPS Overlay`, `Keystrokes`) и конфигуратор **HUD & Tweaks**.
+* **Стабильный цикл мира в Horizon** — исправлено зависание окна при создании мира и выходе в главное меню (автоматическая коррекция `framePacing:precise` + системный Win32 watchdog отрисовки без необходимости кликать ЛКМ).
 
 </td>
 <td width="50%" valign="top">
 
-### 🌐 Друзья через БД и игра без Radmin и Hamachi
-* **Заявки в друзья по базе данных Supabase** — поиск игроков с проверкой существования ника в БД (`launcher_profiles`), отправка, принятие и отклонение заявок.
-* **Встроенный P2P-туннель (`iroh` QUIC NAT-traversal + `igd-next` UPnP)** прямо во вкладке **«Друзья»**.
-* Хост выбирает порт локального сервера (`Открыть для сети`) и получает короткий **код комнаты** или прямой адрес при пробросе UPnP.
-* Гости подключаются по коду комнаты — лаунчер поднимает локальный прокси и умеет сразу запускать игру с автовходом в мир (`QuickPlay` / `--server`).
+### 🔐 Единый профиль, мульти-привязка и OAuth
+* **Мульти-привязка (`linked_accounts`)** — привязывайте несколько способов входа (**Skyline Cloud**, **Ely.by**, **Microsoft / Mojang**, **Оффлайн**) к одному профилю в базе данных Supabase.
+* **Быстрый старт через сторонний вход** — при первом входе через Ely.by или Microsoft не нужно придумывать пароль: открывается модальное окно выбора только уникального **никнейма-тега** для друзей и мультиплеера.
+* **Microsoft / Mojang в 1 клик** — встроенная авторизация через Device Code прямо из интерфейса лаунчера.
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-### ☁️ Skyline Cloud, Ely.by и свои аватарки
-* **Skyline Cloud (Supabase)** — регистрация и вход по логину/e-mail и паролю, хранение профиля и синхронизация пользовательской **аватарки (`.png`, `.jpg`, `.webp`)** через удалённую БД и Supabase Storage.
-* **Ely.by + `authlib-injector`** — полная поддержка скинов, плащей и 2FA.
-* **Оффлайн-аккаунты** — генерация никнейма и локальная аватарка без подключения к сети.
+### 🌐 Друзья (Supabase Realtime) и «Играть вместе»
+* **Строго социальная вкладка «Друзья»** — только поиск по тегу в БД, входящие/исходящие заявки и список друзей с живым статусом (**«В сети»**, **«Хостит игру»**) на базе WebSocket-подписки **Supabase Realtime**.
+* **Мгновенные push-уведомления** — при запуске сервера у всех друзей в сети появляется баннер с кнопкой **«Быстро подключиться»**.
+* **Защищённая вкладка «Играть вместе»** — полностью скрыта до авторизации в БД; объединяет запуск выделенного сервера (Java / Horizon), прямой вход по IP/ссылке и низкопинговый кооператив (**Direct TCP / UPnP + Iroh QUIC P2P**).
 
 </td>
 <td width="50%" valign="top">
 
-### 📦 Сборки, моды Modrinth и кастомизация
-* **Импорт и экспорт сборок** — экспорт профилей в `.zip` (при желании вместе с мирами `saves/`), а также импорт `.mrpack` (Modrinth), CurseForge и `.zip` с авторазрешением зависимостей.
-* **Каталог Modrinth** — поиск модов, ресурспаков, шейдеров, проверка обновлений и мгновенная установка.
-* **Acid Lime & Obsidian UI** — настройка акцентного цвета, размытия стекла, собственного фона, магнитных кнопок и курсора; всё работает внутри нативного **WebView2-окна** (никаких вкладок внешнего браузера!).
+### 🎨 Скины, Antigravity UI и атмосфера
+* **Отдельная вкладка «Скины»** — онлайн-каталог с поиском, подтягиванием с **Ely.by**, загрузкой своих `.png` и универсальным переключателем модели **Classic (4px) / Slim (3px)** для Java и Horizon Rust.
+* **Спокойный стиль Antigravity** — тёмная матовая палитра (`#0B0D12` / `#141821` / `#7C9CFF`), плавные 3D-анимации карточек аккаунтов, настраиваемое стекло и свой фон.
+* **Атмосферные эффекты** — включаемый/отключаемый **снег** в лаунчере и интерактивный **дым, расходящийся за курсором мыши**.
 
 </td>
 </tr>
@@ -93,13 +103,13 @@
 
 ## ⬇️ Установка (Windows 10 / 11 x64)
 
-1. Перейдите в раздел **[Releases](https://sourcecraft.dev/leha-kulakov-10/skyline-launcher/releases)** этого репозитория.
-2. Скачайте **`SkylineLauncher-Setup-0.3.5.exe`**.
-3. Запустите установщик, выберите папку (по умолчанию `%LOCALAPPDATA%\Programs\Skyline Launcher`) и отметьте создание ярлыков на Рабочем столе и в меню «Пуск».
-4. Удалить программу в любой момент можно штатно через **Параметры Windows → Установленные приложения** («Skyline Launcher»).
+1. Перейдите в раздел **[Releases](https://github.com/skyl1neeee/skyline-launcher/releases)** этого репозитория.
+2. Скачайте **`SkylineLauncher-Setup-0.5.0.exe`**.
+3. Запустите установщик, выберите папку (по умолчанию `%LOCALAPPDATA%\Programs\Skyline Launcher`) и при желании отметьте создание ярлыков на Рабочем столе и в меню «Пуск».
+4. Удалить лаунчер в любой момент можно штатно через **Параметры Windows → Установленные приложения** («Skyline Launcher»).
 
 > [!TIP]
-> **Требования:** Windows 10/11 (x64) с системным компонентом Microsoft Edge WebView2 Runtime (предустановлен в Windows 11 и большинстве систем Windows 10). Java-среда при необходимости скачивается самим лаунчером автоматически.
+> **Требования:** Windows 10/11 (x64) с системным компонентом Microsoft Edge WebView2 Runtime (предустановлен в Windows 11 и большинстве сборок Windows 10). Java-среда (Adoptium JRE) скачивается самим лаунчером автоматически при первом запуске нужной версии.
 
 ---
 
@@ -107,24 +117,28 @@
 
 ```text
 mc-launcher/
-├── src/                  # Rust + Tauri v2 backend
-│   ├── main.rs           # Tauri IPC команды, события запуска и управление состоянием
-│   ├── models.rs         # Конфигурация сборок, аккаунтов, друзей и тем
-│   ├── auth.rs           # Оффлайн UUID + Ely.by Yggdrasil / 2FA авторизация
-│   ├── cloud_auth.rs     # Интеграция с Supabase (регистрация, вход, загрузка аватарок)
-│   ├── minecraft.rs      # Манифесты Mojang/Fabric/Quilt/NeoForge/Forge и запуск JVM
-│   ├── horizon.rs        # Управление Rust Horizon клиентом, .hmod / Wasm / Lua
-│   ├── coop.rs           # P2P кооператив поверх iroh (QUIC NAT traversal) и UPnP
-│   ├── mods.rs           # Modrinth API, установка/обновление/импорт модов
-│   ├── modpacks.rs       # Экспорт .zip и импорт .mrpack / CurseForge / Skyline сборок
-│   └── java.rs           # Поиск системной Java и скачивание Adoptium JRE
-├── ui/                   # Frontend (React 19 + TypeScript + Framer Motion + Lucide)
+├── src/                      # Rust + Tauri v2 backend
+│   ├── main.rs               # Tauri IPC команды, события запуска и управление состоянием
+│   ├── models.rs             # Конфигурация сборок, аккаунтов, друзей и тем
+│   ├── config.rs             # Загрузка/сохранение JSON-конфига и миграция тем
+│   ├── auth.rs               # Оффлайн UUID, Ely.by Yggdrasil + 2FA, Microsoft Device Code
+│   ├── cloud_auth.rs         # Единый профиль Supabase, linked_accounts, друзья и лобби
+│   ├── skins.rs              # Онлайн-база скинов, загрузка .png и Classic/Slim для Java + Horizon
+│   ├── minecraft.rs          # Манифесты Mojang/Fabric/Quilt/NeoForge/Forge и запуск JVM
+│   ├── horizon.rs            # Rust Horizon 26.3, каталог dl.playhorizon.dev, WASM и Win32 watchdog
+│   ├── server.rs             # Встроенный запуск локального сервера Java / Horizon для кооператива
+│   ├── coop.rs               # P2P кооператив поверх iroh (QUIC NAT traversal), TCP и UPnP
+│   ├── mods.rs               # Modrinth API, установка/обновление/импорт модов
+│   ├── modpacks.rs           # Экспорт .zip и импорт .mrpack / CurseForge / Skyline сборок
+│   └── java.rs               # Поиск системной Java и скачивание Adoptium JRE
+├── ui/                       # Frontend (React 19 + TypeScript + Framer Motion + Supabase Realtime)
 │   └── src/
-│       ├── pages/        # Главная, Сборки, Моды, Друзья, Аккаунты, Кастомизация, Консоль, Настройки
-│       └── components/   # Sidebar, TitleBar, PixelAvatar, MagneticButton, BackdropCanvas
-├── installer/            # Нативный Win32 GUI установщик (SkylineLauncher-Setup.exe)
-├── supabase/             # SQL-схема (RLS + Storage bucket) и Edge Function launcher-auth
-└── icons/                # Иконка приложения icon.ico / icon.png
+│       ├── hooks/            # useCloudRealtime (WebSocket-статусы лобби и push-уведомления)
+│       ├── pages/            # Home, Profiles, Mods, Skins, PlayTogether, Friends, Accounts, Customize, Logs, Settings
+│       └── components/       # Sidebar, TitleBar, AtmosphericEffects, FirstTimeTagModal, HorizonModsView, SkinViewerCanvas
+├── installer/                # Нативный Win32 GUI установщик (SkylineLauncher-Setup-0.5.0.exe)
+├── supabase/                 # SQL-миграции (RLS, Realtime publication) и Edge Functions
+└── icons/                    # Иконка приложения icon.ico / icon.png
 ```
 
 ---
@@ -134,7 +148,7 @@ mc-launcher/
 ### Требования
 * **Rust** (`x86_64-pc-windows-gnu` + MinGW-w64 / `windres`)
 * **Node.js 20+** и `npm`
-* **Python 3** (для упаковки архива установщика)
+* **Python 3** (для упаковки payload-архива установщика)
 
 ### 1. Сборка фронтенда и лаунчера
 ```powershell
@@ -152,17 +166,17 @@ npm --prefix ui run build
 ### 2. Сборка установщика `.exe`
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
-# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.3.5.exe
+# Готовый установщик появится в .\dist\SkylineLauncher-Setup-0.5.0.exe
 ```
 
 ### 3. Юнит-тесты
 ```powershell
 $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\mc-launcher-target"
-cargo test
+cargo test --quiet
 ```
 
 ---
 
 <div align="center">
-  <sub>Skyline Launcher v0.3.1 • Rust + Tauri v2 + React + Supabase + Iroh P2P</sub>
+  <sub>Skyline Launcher v0.5.0 • Rust + Tauri v2 + React + Supabase Realtime + Direct TCP / UPnP / Iroh P2P</sub>
 </div>

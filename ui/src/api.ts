@@ -33,6 +33,7 @@ import type {
   ModUpdateInfo,
   ModrinthSearchResponse,
   ModrinthVersion,
+  NavTab,
   OAuthCompleteDto,
   OAuthResolveDto,
   PickedBackgroundDto,
@@ -83,6 +84,28 @@ function makeOfflineUuid(name: string): string {
   )}-${hex.slice(20, 32)}`;
 }
 
+const VALID_NAV_TABS: readonly NavTab[] = [
+  "home",
+  "profiles",
+  "mods",
+  "skins",
+  "play_together",
+  "friends",
+  "accounts",
+  "customize",
+  "logs",
+  "settings",
+];
+
+function readPreviewTabParam(): NavTab {
+  if (typeof window === "undefined" || isTauriRuntime()) return "home";
+  const param = new URLSearchParams(window.location.search).get("tab");
+  if (param && (VALID_NAV_TABS as readonly string[]).includes(param)) {
+    return param as NavTab;
+  }
+  return "home";
+}
+
 function getPreviewStore(): PreviewStore {
   if (previewStore) return previewStore;
 
@@ -97,22 +120,44 @@ function getPreviewStore(): PreviewStore {
 
   const acc1: Account = {
     id: "acc-skyline-1",
-    kind: "SkylineCloud",
-    username: "nikita26",
-    uuid: makeOfflineUuid("nikita26"),
-    ely_login: "nikita26@skyline.gg",
-    access_token: "preview-cloud-token",
+    kind: "ElyBy",
+    username: "sk1lin3",
+    uuid: makeOfflineUuid("sk1lin3"),
+    ely_login: "sk1lin3@ely.by",
+    access_token: "preview-ely-token",
     client_token: null,
     avatar_path: null,
     avatar_url: null,
     skin_path: "skins/acc-skyline-1.png",
-    skin_variant: "classic",
-    remote_user_id: "usr-skyline-26",
+    skin_variant: "slim",
+    remote_user_id: "usr-skyline-1",
+    cloud_username: "sk1lin3",
+    cloud_access_token: "preview-cloud-token",
+    cloud_refresh_token: "preview-refresh-token",
     created_at: new Date().toISOString(),
   };
 
   const acc2: Account = {
-    id: "acc-offline-2",
+    id: "acc-cloud-2",
+    kind: "SkylineCloud",
+    username: "sk1lin3",
+    uuid: makeOfflineUuid("sk1lin3"),
+    ely_login: "sk1lin3@skyline.gg",
+    access_token: "preview-cloud-token",
+    client_token: null,
+    avatar_path: null,
+    avatar_url: null,
+    skin_path: "skins/acc-cloud-2.png",
+    skin_variant: "classic",
+    remote_user_id: "usr-skyline-1",
+    cloud_username: "sk1lin3",
+    cloud_access_token: "preview-cloud-token",
+    cloud_refresh_token: "preview-refresh-token",
+    created_at: new Date().toISOString(),
+  };
+
+  const acc3: Account = {
+    id: "acc-offline-3",
     kind: "Offline",
     username: "CobaltRunner",
     uuid: makeOfflineUuid("CobaltRunner"),
@@ -121,18 +166,18 @@ function getPreviewStore(): PreviewStore {
     client_token: null,
     avatar_path: null,
     avatar_url: null,
-    skin_path: "skins/acc-offline-2.png",
-    skin_variant: "slim",
+    skin_path: "skins/acc-offline-3.png",
+    skin_variant: "classic",
     remote_user_id: null,
     created_at: new Date().toISOString(),
   };
 
   const now = new Date().toISOString();
   const config: LauncherConfig = {
-    data_dir: "C:\\Users\\Player\\AppData\\Roaming\\SkylineLauncher",
+    data_dir: "C:\\Users\\Player\\AppData\\Roaming\\.rust-mc-launcher",
     selected_account_id: acc1.id,
     selected_instance_id: "inst-horizon-26-3",
-    accounts: [acc1, acc2],
+    accounts: [acc1, acc2, acc3],
     instances: [
       {
         id: "inst-horizon-26-3",
@@ -327,7 +372,7 @@ export const api = {
       ],
       vanilla_mods_dir: null,
       is_launching: false,
-      initial_tab: "home",
+      initial_tab: readPreviewTabParam(),
       custom_bg_data_url: null,
       horizon_local_available: true,
       horizon_local_mc_version: "26.3",
@@ -993,8 +1038,193 @@ export const api = {
     isTauriRuntime()
       ? invoke<void>("download_java_version_files", { instanceId })
       : Promise.resolve(),
-  getHorizonMods: (instanceId: string) =>
-    invoke<HorizonModsState>("get_horizon_mods", { instanceId }),
+  getHorizonMods: async (instanceId: string): Promise<HorizonModsState> => {
+    if (isTauriRuntime()) {
+      return invoke<HorizonModsState>("get_horizon_mods", { instanceId });
+    }
+    return {
+      extras: {
+        fullbright: true,
+        dynamic_lights: true,
+        zoom: true,
+        zoom_level: 5,
+        zoom_smooth: true,
+        fps: true,
+        fps_corner: "top-left",
+        fps_lows: false,
+        keystrokes: true,
+        keystrokes_corner: "bottom-left",
+        keystrokes_cps: true,
+        minimap: false,
+        minimap_corner: "top-right",
+        minimap_size: 120,
+        minimap_shape: "round",
+        minimap_zoom: 2,
+        minimap_rotate: true,
+        auto_reconnect: true,
+        mouse_tweaks: true,
+        mouse_tweaks_wheel: true,
+        sort: true,
+        discord_presence: true,
+      },
+      hmods: [
+        {
+          id: "zoom",
+          file_name: "zoom-3.0.3.hmod",
+          name: "Zoom",
+          version: "3.0.3",
+          description: "Приближение камеры по клавише Z (синхронизировано)",
+          kind: "WASM",
+          enabled: true,
+          size_bytes: 2880581,
+          folder: "horizon-mods",
+          icon_data_url: null,
+        },
+        {
+          id: "fps_overlay",
+          file_name: "fps_overlay-2.1.0.hmod",
+          name: "FPS Overlay",
+          version: "2.1.0",
+          description: "Компактный счётчик FPS и 1% low в углу экрана",
+          kind: "WASM",
+          enabled: true,
+          size_bytes: 412800,
+          folder: "horizon-mods",
+          icon_data_url: null,
+        },
+        {
+          id: "keystrokes",
+          file_name: "keystrokes-1.8.0.hmod",
+          name: "Keystrokes HUD",
+          version: "1.8.0",
+          description: "Отображение нажатий WASD, кликов мыши и CPS",
+          kind: "WASM",
+          enabled: true,
+          size_bytes: 389120,
+          folder: "horizon-mods",
+          icon_data_url: null,
+        },
+        {
+          id: "shaderpacks:Daybreak",
+          file_name: "daybreak.hshader",
+          name: "Daybreak Shaders",
+          version: "26.3",
+          description: "Лёгкий PBR-шейдер для Horizon Rust",
+          kind: "Shader",
+          enabled: true,
+          size_bytes: 645120,
+          folder: "shaderpacks",
+          icon_data_url: null,
+        },
+      ],
+      remote_mods: [
+        {
+          id: "zoom",
+          name: "Zoom",
+          kind: "mod",
+          description: "Плавное приближение камеры по клавише Z",
+          author: "Horizon",
+          version: "3.0.3",
+          download_url: "https://dl.playhorizon.dev/mods/files/zoom-3.0.3.hmod",
+          file_name: "zoom-3.0.3.hmod",
+          size_bytes: 2880581,
+          categories: ["utility"],
+          tags: ["zoom", "camera"],
+          runtime: "wasm",
+          requires_sdk: false,
+          game_version: "26.3",
+          published: "2026-11-19",
+        },
+        {
+          id: "fps_overlay",
+          name: "FPS Overlay",
+          kind: "mod",
+          description: "Точный счётчик FPS и фреймтайма на Rust + WASM",
+          author: "Horizon",
+          version: "2.1.0",
+          download_url: "https://dl.playhorizon.dev/mods/files/fps_overlay-2.1.0.hmod",
+          file_name: "fps_overlay-2.1.0.hmod",
+          size_bytes: 412800,
+          categories: ["hud"],
+          tags: ["fps", "hud"],
+          runtime: "wasm",
+          requires_sdk: false,
+          game_version: "26.3",
+          published: "2026-11-18",
+        },
+        {
+          id: "keystrokes",
+          name: "Keystrokes HUD",
+          kind: "mod",
+          description: "Индикатор клавиш WASD и CPS счётчик",
+          author: "Horizon",
+          version: "1.8.0",
+          download_url: "https://dl.playhorizon.dev/mods/files/keystrokes-1.8.0.hmod",
+          file_name: "keystrokes-1.8.0.hmod",
+          size_bytes: 389120,
+          categories: ["hud"],
+          tags: ["keystrokes", "pvp"],
+          runtime: "wasm",
+          requires_sdk: false,
+          game_version: "26.3",
+          published: "2026-11-18",
+        },
+        {
+          id: "daybreak",
+          name: "Daybreak Shaders",
+          kind: "shader",
+          description: "Объёмный свет и отражения воды для Horizon 26.3",
+          author: "Horizon Shaders",
+          version: "1.4.2",
+          download_url: "https://dl.playhorizon.dev/mods/files/daybreak.hshader",
+          file_name: "daybreak.hshader",
+          size_bytes: 645120,
+          categories: ["shader"],
+          tags: ["shaders", "lighting"],
+          runtime: "shader",
+          requires_sdk: false,
+          game_version: "26.3",
+          published: "2026-11-20",
+        },
+        {
+          id: "sodium_extras",
+          name: "Horizon Chunk Booster",
+          kind: "mod",
+          description: "Асинхронная подгрузка чанков и сглаженный LOD горизонта",
+          author: "AetherDev",
+          version: "2.0.4",
+          download_url: "https://dl.playhorizon.dev/mods/files/chunk_booster-2.0.4.hmod",
+          file_name: "chunk_booster-2.0.4.hmod",
+          size_bytes: 912000,
+          categories: ["optimization"],
+          tags: ["performance", "chunks"],
+          runtime: "wasm",
+          requires_sdk: false,
+          game_version: "26.3",
+          published: "2026-11-21",
+        },
+        {
+          id: "skins_3d",
+          name: "3D Skins Layer",
+          kind: "native-mod",
+          description: "Объёмный внешний слой скина и детализированные модели",
+          author: "_idom_",
+          version: "2.0.1",
+          download_url: "https://dl.playhorizon.dev/mods/files/skins_3d-2.0.1.hmod",
+          file_name: "skins_3d-2.0.1.hmod",
+          size_bytes: 516000,
+          categories: ["cosmetics"],
+          tags: ["skins", "3d"],
+          runtime: "native",
+          requires_sdk: true,
+          game_version: "26.3",
+          published: "2026-11-15",
+        },
+      ],
+      registry_online: true,
+      registry_note: "Подключено к dl.playhorizon.dev (302 мода в каталоге)",
+    };
+  },
   saveHorizonExtras: (instanceId: string, extras: HorizonExtrasSettings) =>
     invoke<HorizonModsState>("save_horizon_extras_cmd", { instanceId, extras }),
   toggleHorizonMod: (instanceId: string, modId: string, enabled: boolean) =>
@@ -1052,13 +1282,82 @@ export const api = {
         active.remote_user_id &&
         (active.kind === "SkylineCloud" || active.cloud_access_token)
     );
+    const now = new Date().toISOString();
     return {
       requires_cloud_auth: !connected,
       cloud_username: connected
         ? active?.cloud_username || active?.username || null
         : null,
-      friends: [],
-      incoming: [],
+      friends: connected
+        ? [
+            {
+              friendship_id: "fr-1",
+              user_id: "usr-alex",
+              username: "AlexPlay",
+              mc_uuid: makeOfflineUuid("AlexPlay"),
+              avatar_url: null,
+              note: "Строим замок на 26.3",
+              room_code: "SKY-HORIZON-263",
+              status: "hosting",
+              room_name: "Выживание без лагов",
+              mc_version: "26.3",
+              engine: "RustHorizon",
+              loader: "Vanilla",
+              players_count: 2,
+              max_players: 8,
+              created_at: now,
+              updated_at: now,
+            },
+            {
+              friendship_id: "fr-2",
+              user_id: "usr-kira",
+              username: "KiraCraft",
+              mc_uuid: makeOfflineUuid("KiraCraft"),
+              avatar_url: null,
+              note: "Онлайн в лаунчере",
+              room_code: null,
+              status: "online",
+              room_name: null,
+              mc_version: null,
+              engine: null,
+              loader: null,
+              created_at: now,
+              updated_at: now,
+            },
+            {
+              friendship_id: "fr-3",
+              user_id: "usr-max",
+              username: "MaxBuilder",
+              mc_uuid: makeOfflineUuid("MaxBuilder"),
+              avatar_url: null,
+              note: "",
+              room_code: null,
+              status: "offline",
+              room_name: null,
+              mc_version: null,
+              engine: null,
+              loader: null,
+              created_at: now,
+              updated_at: now,
+            },
+          ]
+        : [],
+      incoming: connected
+        ? [
+            {
+              friendship_id: "fr-req-1",
+              user_id: "usr-mira",
+              username: "MiraPixel",
+              mc_uuid: makeOfflineUuid("MiraPixel"),
+              avatar_url: null,
+              note: "Привет! Пойдём в Horizon Rust?",
+              room_code: null,
+              status: "online",
+              created_at: now,
+              updated_at: now,
+            },
+          ]
+        : [],
       outgoing: [],
       message: null,
     };
@@ -1070,7 +1369,24 @@ export const api = {
   cloudListLinked: () =>
     isTauriRuntime()
       ? invoke<LinkedAccountDto[]>("cloud_list_linked_cmd")
-      : Promise.resolve([]),
+      : Promise.resolve([
+          {
+            id: "lnk-elyby-1",
+            provider: "elyby",
+            provider_account_id: "sk1lin3@ely.by",
+            provider_username: "sk1lin3",
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          {
+            id: "lnk-skyline-2",
+            provider: "skyline",
+            provider_account_id: "sk1lin3@skyline.gg",
+            provider_username: "sk1lin3",
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ]),
   cloudLinkAccount: (targetAccountId: string) =>
     invoke<OAuthCompleteDto>("cloud_link_account_cmd", { targetAccountId }),
   cloudUnlinkAccount: (provider: string, providerAccountId: string) =>
@@ -1103,8 +1419,33 @@ export const api = {
     invoke<CloudFriendsStateDto>("cloud_friend_remove", { friendshipId }),
   toggleFriendFavorite: (userId: string) =>
     invoke<LauncherConfig>("toggle_friend_favorite", { userId }),
-  coopGetState: () => invoke<CoopStateDto>("coop_get_state"),
-  coopProbePorts: () => invoke<number[]>("coop_probe_ports"),
+  coopGetState: async (): Promise<CoopStateDto> => {
+    if (isTauriRuntime()) return invoke<CoopStateDto>("coop_get_state");
+    return {
+      host: {
+        active: false,
+        local_port: 25565,
+        room_code: null,
+        upnp_addr: null,
+        upnp_note: "Готов к прямому подключению и P2P",
+        active_peers: 0,
+        total_connections: 0,
+        status_text: "Туннель не запущен",
+      },
+      join: {
+        active: false,
+        host_nick: "",
+        room_name: "",
+        local_connect_addr: null,
+        active_streams: 0,
+        status_text: "Нет подключения",
+      },
+    };
+  },
+  coopProbePorts: () =>
+    isTauriRuntime()
+      ? invoke<number[]>("coop_probe_ports")
+      : Promise.resolve([25565]),
   coopDecodeTicket: (roomCode: string) =>
     invoke<CoopTicket>("coop_decode_ticket", { roomCode }),
   coopStartHost: (
@@ -1128,7 +1469,24 @@ export const api = {
     invoke<CoopJoinStatus>("coop_start_join", { roomCode, localPort: localPort ?? null }),
   coopStopJoin: () => invoke<CoopStateDto>("coop_stop_join"),
 
-  serverGetState: () => invoke<LocalServerStatus>("server_get_state"),
+  serverGetState: async (): Promise<LocalServerStatus> => {
+    if (isTauriRuntime()) return invoke<LocalServerStatus>("server_get_state");
+    return {
+      active: false,
+      starting: false,
+      engine: "RustHorizon",
+      mc_version: "26.3",
+      loader: "Vanilla",
+      port: 25565,
+      room_name: "Skyline World",
+      world_name: "SkylineWorld",
+      online_mode: false,
+      local_connect_addr: null,
+      server_dir: null,
+      logs: [],
+      error: null,
+    };
+  },
   serverStartAndHost: (params: {
     engine: GameEngine;
     mcVersion: string;
@@ -1174,7 +1532,10 @@ export const api = {
   serverStop: () => invoke<ServerAndCoopDto>("server_stop"),
   serverSendCommand: (command: string) =>
     invoke<LocalServerStatus>("server_send_command", { command }),
-  serverGetCustomCommands: () => invoke<CustomServerCommand[]>("server_get_custom_commands"),
+  serverGetCustomCommands: () =>
+    isTauriRuntime()
+      ? invoke<CustomServerCommand[]>("server_get_custom_commands")
+      : Promise.resolve([]),
   serverSetCustomCommands: (commands: CustomServerCommand[]) =>
     invoke<CustomServerCommand[]>("server_set_custom_commands", { commands }),
 };
