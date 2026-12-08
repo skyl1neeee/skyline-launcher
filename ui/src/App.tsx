@@ -36,6 +36,7 @@ import {
 import { HomePage } from "./pages/HomePage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { ModsPage } from "./pages/ModsPage";
+import { SkinsPage } from "./pages/SkinsPage";
 import { FriendsPage } from "./pages/FriendsPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { CustomizationPage, DEFAULT_THEME } from "./pages/CustomizationPage";
@@ -138,7 +139,6 @@ export function App() {
   const spotlightRef = useRef<HTMLDivElement | null>(null);
 
   const [config, setConfig] = useState<LauncherConfig | null>(null);
-  const [openSkinStudioOnAccounts, setOpenSkinStudioOnAccounts] = useState(false);
   const [customBgDataUrl, setCustomBgDataUrl] = useState<string | null>(null);
   const [javaInstallations, setJavaInstallations] = useState<JavaInstallation[]>([]);
   const [vanillaModsDir, setVanillaModsDir] = useState<string | null>(null);
@@ -794,10 +794,7 @@ export function App() {
                           showToast(String(e), true);
                         }
                       }}
-                      onOpenSkinStudio={() => {
-                        setOpenSkinStudioOnAccounts(true);
-                        setActiveTab("accounts");
-                      }}
+                      onOpenSkinStudio={() => setActiveTab("skins")}
                       onNavigate={setActiveTab}
                     />
                   )}
@@ -837,6 +834,20 @@ export function App() {
                       onModsUpdated={setInstalledMods}
                       onOpenVersionsModal={handleOpenVersionsModal}
                       onGoProfiles={() => setActiveTab("profiles")}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activeTab === "skins" && (
+                    <SkinsPage
+                      activeAccount={activeAccount}
+                      skinDataUrls={skinDataUrls}
+                      onAccountsMutated={(dto) => {
+                        setConfig(dto.config);
+                        setAvatarDataUrls(dto.avatar_data_urls);
+                        if (dto.skin_data_urls) setSkinDataUrls(dto.skin_data_urls);
+                      }}
+                      onGoAccounts={() => setActiveTab("accounts")}
                       onToast={showToast}
                     />
                   )}
@@ -912,8 +923,7 @@ export function App() {
                       selectedAccountId={activeAccount?.id || null}
                       avatarDataUrls={avatarDataUrls}
                       skinDataUrls={skinDataUrls}
-                      initialOpenSkin={openSkinStudioOnAccounts}
-                      onConsumedInitialSkin={() => setOpenSkinStudioOnAccounts(false)}
+                      onOpenSkins={() => setActiveTab("skins")}
                       onAccountsMutated={(dto) => {
                         setConfig(dto.config);
                         setAvatarDataUrls(dto.avatar_data_urls);

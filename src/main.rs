@@ -21,7 +21,8 @@ use crate::auth::{
 use tauri::Manager;
 use crate::skins::{
     clear_local_skin_file, collect_skin_data_urls, fetch_remote_skin_by_nickname,
-    fetch_skin_for_account, normalize_skin_variant, skins_dir, validate_skin_png,
+    fetch_skin_for_account, normalize_skin_variant, search_online_skin_catalog, skins_dir,
+    validate_skin_png, SkinCatalogPage,
 };
 
 use auth::{
@@ -932,9 +933,7 @@ async fn sync_account_skin(
         (state.http.clone(), skins_dir(&cfg.data_dir), found)
     };
 
-    let Ok((png_bytes, variant)) = fetch_skin_for_account(&client, &acc).await else {
-        return Ok(None);
-    };
+    let (png_bytes, variant) = fetch_skin_for_account(&client, &acc).await?;
     validate_skin_png(&png_bytes)?;
     std::fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
     let dest = sdir.join(format!("{}.png", acc.id));
@@ -1001,6 +1000,22 @@ async fn pick_and_set_skin(
     }
     save_config(&cfg)?;
     Ok(Some(accounts_mutation_dto(&cfg)))
+}
+
+#[tauri::command]
+async fn search_skin_catalog(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    cursor: Option<String>,
+    size: Option<usize>,
+) -> Result<SkinCatalogPage, String> {
+    search_online_skin_catalog(
+        &state.http,
+        query.as_deref(),
+        cursor.as_deref(),
+        size.unwrap_or(16),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2516,6 +2531,7 @@ fn main() {
             clear_account_avatar_cmd,
             ms_interactive_login,
             sync_account_skin,
+            search_skin_catalog,
             pick_and_set_skin,
             fetch_skin_by_nickname,
             set_skin_from_data_url,

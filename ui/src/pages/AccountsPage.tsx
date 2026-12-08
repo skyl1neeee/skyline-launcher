@@ -12,12 +12,10 @@ import {
   EyeOff,
   Gamepad2,
   LogIn,
-  RefreshCw,
   RotateCcw,
   Shield,
   Shirt,
   Trash2,
-  Upload,
   UserPlus,
 } from "lucide-react";
 import { api } from "../api";
@@ -50,9 +48,8 @@ interface AccountsPageProps {
   onPickAvatar: (id: string) => Promise<void>;
   onClearAvatar: (id: string) => Promise<void>;
   onAccountsMutated: (dto: AccountsMutationDto) => void;
+  onOpenSkins?: () => void;
   onToast: (msg: string, isError?: boolean) => void;
-  initialOpenSkin?: boolean;
-  onConsumedInitialSkin?: () => void;
 }
 
 export function AccountsPage({
@@ -69,9 +66,8 @@ export function AccountsPage({
   onPickAvatar,
   onClearAvatar,
   onAccountsMutated,
+  onOpenSkins,
   onToast,
-  initialOpenSkin,
-  onConsumedInitialSkin,
 }: AccountsPageProps) {
   const [deckIndex, setDeckIndex] = useState(0);
 
@@ -96,32 +92,13 @@ export function AccountsPage({
   const [elyError, setElyError] = useState<string | null>(null);
 
   const [avatarBusyId, setAvatarBusyId] = useState<string | null>(null);
-  const [skinBusy, setSkinBusy] = useState(false);
-  const [skinError, setSkinError] = useState<string | null>(null);
-  const [skinVariant, setSkinVariant] = useState<"classic" | "slim">("classic");
   const [showAddAccount, setShowAddAccount] = useState(accounts.length === 0);
-  const [showSkinStudio, setShowSkinStudio] = useState(Boolean(initialOpenSkin));
   const [msBusy, setMsBusy] = useState(false);
   const [msError, setMsError] = useState<string | null>(null);
   const syncedIdsRef = useRef<Set<string>>(new Set());
 
   const activeAccount =
     accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
-
-  useEffect(() => {
-    if (activeAccount?.skin_variant === "slim") {
-      setSkinVariant("slim");
-    } else {
-      setSkinVariant("classic");
-    }
-  }, [activeAccount?.id, activeAccount?.skin_variant]);
-
-  useEffect(() => {
-    if (initialOpenSkin) {
-      setShowSkinStudio(true);
-      onConsumedInitialSkin?.();
-    }
-  }, [initialOpenSkin, onConsumedInitialSkin]);
 
   // Automatically sync skin from Ely.by / Mojang once per session for existing accounts missing a skin.
   useEffect(() => {
@@ -282,79 +259,6 @@ export function AccountsPage({
       await onClearAvatar(accountId);
     } finally {
       setAvatarBusyId(null);
-    }
-  };
-
-  const handlePickSkinFile = async () => {
-    if (!activeAccount) {
-      onToast("Сначала создайте или выберите аккаунт", true);
-      return;
-    }
-    setSkinBusy(true);
-    setSkinError(null);
-    try {
-      const dto = await api.pickAndSetSkin(activeAccount.id, skinVariant);
-      if (dto) {
-        onAccountsMutated(dto);
-        onToast(
-          activeAccount.kind === "Microsoft"
-            ? "Скин загружен на сервер Mojang и синхронизирован!"
-            : "Скин установлен для Horizon (Rust) и Java Edition!"
-        );
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setSkinError(msg);
-      onToast(msg, true);
-    } finally {
-      setSkinBusy(false);
-    }
-  };
-
-  const handleVariantChange = async (next: "classic" | "slim") => {
-    setSkinVariant(next);
-    if (!activeAccount) return;
-    try {
-      const dto = await api.setSkinVariant(activeAccount.id, next);
-      onAccountsMutated(dto);
-    } catch {
-      // Keep local variant selection
-    }
-  };
-
-  const handleClearSkin = async () => {
-    if (!activeAccount) return;
-    setSkinBusy(true);
-    setSkinError(null);
-    try {
-      const dto = await api.clearAccountSkin(activeAccount.id);
-      onAccountsMutated(dto);
-      onToast("Пользовательский скин сброшен");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setSkinBusy(false);
-    }
-  };
-
-  const handleSyncAccountSkin = async () => {
-    if (!activeAccount) return;
-    setSkinBusy(true);
-    setSkinError(null);
-    try {
-      const dto = await api.syncAccountSkin(activeAccount.id);
-      if (dto) {
-        onAccountsMutated(dto);
-        onToast("Скин и аватарка подтянуты из профиля!");
-      } else {
-        onToast("На сервере не найден скин для этого аккаунта", true);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setSkinError(msg);
-      onToast(msg, true);
-    } finally {
-      setSkinBusy(false);
     }
   };
 
@@ -969,14 +873,16 @@ export function AccountsPage({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <MagneticButton
-                className="studio-btn"
-                style={{ padding: "9px 14px", fontSize: 12.5 }}
-                onClick={() => setShowSkinStudio((v) => !v)}
-              >
-                <Shirt size={15} />
-                {showSkinStudio ? "Скрыть скин" : "Скин"}
-              </MagneticButton>
+              {onOpenSkins && (
+                <MagneticButton
+                  className="studio-btn"
+                  style={{ padding: "9px 14px", fontSize: 12.5 }}
+                  onClick={onOpenSkins}
+                >
+                  <Shirt size={15} />
+                  База скинов
+                </MagneticButton>
+              )}
               <MagneticButton
                 className="studio-btn studio-btn-jade"
                 style={{ padding: "9px 14px", fontSize: 12.5 }}
@@ -998,130 +904,6 @@ export function AccountsPage({
                 >
                   <RotateCcw size={14} />
                 </button>
-              )}
-            </div>
-          </div>
-        </SpotlightCard>
-      )}
-
-      {/* Clean standalone Skin panel (no extra deck tabs) */}
-      {activeAccount && showSkinStudio && (
-        <SpotlightCard
-          style={{
-            padding: 18,
-            borderRadius: 20,
-            borderColor: "rgba(255, 77, 121, 0.28)",
-            background:
-              "linear-gradient(135deg, rgba(255, 77, 121, 0.08), rgba(14, 18, 28, 0.85))",
-          }}
-        >
-          <div style={{ display: "flex", gap: 18, alignItems: "center", flexWrap: "wrap" }}>
-            <SkinViewerCanvas
-              skinSrc={activeSkinSrc}
-              username={activeAccount.username}
-              variant={skinVariant}
-              width={142}
-              height={176}
-            />
-
-            <div style={{ flex: 1, minWidth: 230, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <div>
-                  <div className="font-mono" style={{ fontSize: 10.5, color: "#FF4D79", letterSpacing: "0.1em" }}>
-                    СКИН ИГРОКА • JAVA И HORIZON RUST
-                  </div>
-                  <div className="font-display" style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}>
-                    {activeAccount.username}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="studio-btn"
-                  style={{ padding: "6px 11px", fontSize: 12 }}
-                  onClick={() => setShowSkinStudio(false)}
-                >
-                  Скрыть
-                </button>
-              </div>
-
-              <div
-                style={{
-                  display: "inline-grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: 4,
-                  padding: 3,
-                  borderRadius: 999,
-                  background: "rgba(5, 8, 14, 0.72)",
-                  border: "1px solid rgba(255,255,255,0.1)",
-                  maxWidth: 220,
-                }}
-              >
-                {(["classic", "slim"] as const).map((v) => {
-                  const active = skinVariant === v;
-                  return (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => handleVariantChange(v)}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 999,
-                        border: "none",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                        background: active
-                          ? "linear-gradient(135deg, #FF4D79, #E11D48)"
-                          : "transparent",
-                        color: active ? "#FFFFFF" : "var(--text-secondary)",
-                      }}
-                    >
-                      {v === "classic" ? "Classic" : "Slim"}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <MagneticButton
-                  className="studio-btn studio-btn-jade"
-                  style={{ padding: "9px 16px", fontSize: 12.5 }}
-                  disabled={skinBusy}
-                  onClick={handlePickSkinFile}
-                >
-                  <Upload size={14} />
-                  {skinBusy ? "Загрузка..." : "Загрузить .png"}
-                </MagneticButton>
-
-                {(activeAccount.kind === "ElyBy" || activeAccount.kind === "Microsoft") && (
-                  <button
-                    type="button"
-                    className="studio-btn"
-                    style={{ padding: "9px 14px", fontSize: 12.5 }}
-                    disabled={skinBusy}
-                    onClick={handleSyncAccountSkin}
-                  >
-                    <RefreshCw size={14} />
-                    {activeAccount.kind === "ElyBy" ? "Подтянуть с Ely.by" : "Подтянуть с Mojang"}
-                  </button>
-                )}
-
-                {activeSkinSrc && (
-                  <button
-                    type="button"
-                    className="studio-btn studio-btn-danger"
-                    style={{ padding: "9px 12px", fontSize: 12.5 }}
-                    disabled={skinBusy}
-                    onClick={handleClearSkin}
-                  >
-                    <RotateCcw size={14} />
-                    Сбросить
-                  </button>
-                )}
-              </div>
-
-              {skinError && (
-                <div style={{ fontSize: 12, color: "#FDA4AF" }}>{skinError}</div>
               )}
             </div>
           </div>

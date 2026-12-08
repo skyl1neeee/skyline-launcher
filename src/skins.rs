@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 pub const SKYLINE_SKIN_PACK_NAME: &str = "skyline-skin.zip";
 pub const SKYLINE_SKIN_PACK_ENTRY: &str = "file/skyline-skin.zip";
@@ -122,13 +123,18 @@ pub async fn fetch_remote_skin_by_nickname(
     }
 
     // 2. Ely.by SkinSystem (textures JSON -> direct skin PNG)
-    if let Ok(Some(found)) = fetch_ely_skin(client, clean).await {
+    if let Ok(Some(found)) = fetch_ely_skin(client, clean, None).await {
         return Ok(found);
     }
 
     // 3. Minotar fallback
     let minotar_url = format!("https://minotar.net/skin/{clean}");
-    if let Ok(resp) = client.get(&minotar_url).send().await {
+    if let Ok(resp) = client
+        .get(&minotar_url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(bytes) = resp.bytes().await {
                 let vec = bytes.to_vec();
@@ -144,21 +150,16 @@ pub async fn fetch_remote_skin_by_nickname(
     ))
 }
 
-async fn fetch_mojang_skin(
+async fn extract_skin_from_session_profile(
     client: &Client,
-    nickname: &str,
+    profile_url: &str,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
-    let lookup_url = format!("https://api.mojang.com/users/profiles/minecraft/{nickname}");
-    let resp = client.get(&lookup_url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-    let prof: MojangProfileLookup = resp.json().await.map_err(|e| e.to_string())?;
-    let sess_url = format!(
-        "https://sessionserver.mojang.com/session/minecraft/profile/{}",
-        prof.id
-    );
-    let sess_resp = client.get(&sess_url).send().await.map_err(|e| e.to_string())?;
+    let sess_resp = client
+        .get(profile_url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !sess_resp.status().is_success() {
         return Ok(None);
     }
@@ -180,7 +181,12 @@ async fn fetch_mojang_skin(
         .map(|m| normalize_skin_variant(&m).to_string())
         .unwrap_or_else(|| "classic".to_string());
 
-    let img_resp = client.get(&skin.url).send().await.map_err(|e| e.to_string())?;
+    let img_resp = client
+        .get(&skin.url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !img_resp.status().is_success() {
         return Ok(None);
     }
@@ -189,13 +195,37 @@ async fn fetch_mojang_skin(
     Ok(Some((png_bytes, variant)))
 }
 
-async fn fetch_ely_skin(
+async fn fetch_mojang_skin(
     client: &Client,
     nickname: &str,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
-    let tex_url = format!("https://skinsystem.ely.by/textures/{nickname}");
-    if let Ok(resp) = client.get(&tex_url).send().await {
-        if resp.status().is_success() {
+    let lookup_url = format!("https://api.mojang.com/users/profiles/minecraft/{nickname}");
+    let resp = client
+        .get(&lookup_url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let prof: MojangProfileLookup = resp.json().await.map_err(|e| e.to_string())?;
+    let sess_url = format!(
+        "https://sessionserver.mojang.com/session/minecraft/profile/{}",
+        prof.id
+    );
+    extract_skin_from_session_profile(client, &sess_url).await
+}
+
+async fn try_ely_textures_and_png(
+    client: &Client,
+    scheme: &str,
+    nickname: &str,
+    had_network_error: &mut bool,
+) -> Option<(Vec<u8>, String)> {
+    let tex_url = format!("{scheme}://skinsystem.ely.by/textures/{nickname}");
+    match client.get(&tex_url).timeout(Duration::from_secs(6)).send().await {
+        Ok(resp) if resp.status().is_success() => {
             if let Ok(tex) = resp.json::<TexturesMap>().await {
                 if let Some(skin) = tex.skin {
                     let variant = skin
@@ -203,12 +233,17 @@ async fn fetch_ely_skin(
                         .and_then(|m| m.model)
                         .map(|m| normalize_skin_variant(&m).to_string())
                         .unwrap_or_else(|| "classic".to_string());
-                    if let Ok(img_resp) = client.get(&skin.url).send().await {
+                    if let Ok(img_resp) = client
+                        .get(&skin.url)
+                        .timeout(Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
                         if img_resp.status().is_success() {
                             if let Ok(bytes) = img_resp.bytes().await {
                                 let vec = bytes.to_vec();
                                 if validate_skin_png(&vec).is_ok() {
-                                    return Ok(Some((vec, variant)));
+                                    return Some((vec, variant));
                                 }
                             }
                         }
@@ -216,38 +251,267 @@ async fn fetch_ely_skin(
                 }
             }
         }
+        Err(_) => *had_network_error = true,
+        _ => {}
     }
 
-    let direct_url = format!("https://skinsystem.ely.by/skins/{nickname}.png");
-    if let Ok(resp) = client.get(&direct_url).send().await {
-        if resp.status().is_success() {
+    let direct_url = format!("{scheme}://skinsystem.ely.by/skins/{nickname}.png");
+    match client.get(&direct_url).timeout(Duration::from_secs(6)).send().await {
+        Ok(resp) if resp.status().is_success() => {
             if let Ok(bytes) = resp.bytes().await {
                 let vec = bytes.to_vec();
                 if validate_skin_png(&vec).is_ok() {
-                    return Ok(Some((vec, "classic".to_string())));
+                    return Some((vec, "classic".to_string()));
                 }
             }
         }
+        Err(_) => *had_network_error = true,
+        _ => {}
     }
+
+    None
+}
+
+async fn fetch_ely_skin(
+    client: &Client,
+    nickname: &str,
+    uuid: Option<&str>,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let mut had_network_error = false;
+
+    if let Some(u) = uuid.map(str::trim).filter(|s| !s.is_empty()) {
+        for profile_url in [
+            format!("https://account.ely.by/api/authlib-injector/sessionserver/session/minecraft/profile/{u}"),
+            format!("https://authserver.ely.by/session/profile/{u}"),
+        ] {
+            match extract_skin_from_session_profile(client, &profile_url).await {
+                Ok(Some(found)) => return Ok(Some(found)),
+                Err(_) => had_network_error = true,
+                Ok(None) => {}
+            }
+        }
+    }
+
+    for scheme in ["https", "http"] {
+        if let Some(found) =
+            try_ely_textures_and_png(client, scheme, nickname, &mut had_network_error).await
+        {
+            return Ok(Some(found));
+        }
+    }
+
+    if had_network_error {
+        return Err(
+            "Серверы Ely.by не отвечают (возможно, заблокированы провайдером без VPN). Выберите скин в базе на вкладке «Скины» или загрузите .png."
+                .to_string(),
+        );
+    }
+
     Ok(None)
 }
 
 /// Fetches the skin that belongs to a launcher account:
-/// Ely.by accounts use only the Ely.by skin system (never a Mojang namesake),
-/// Microsoft accounts use their own Mojang profile skin.
+/// Ely.by accounts use Ely.by sessionserver + skin system,
+/// Microsoft accounts use Mojang sessionserver + lookup fallback.
 pub async fn fetch_skin_for_account(
     client: &Client,
     account: &Account,
 ) -> Result<(Vec<u8>, String), String> {
     match account.kind {
-        AccountKind::ElyBy => fetch_ely_skin(client, account.username.trim())
+        AccountKind::ElyBy => fetch_ely_skin(client, account.username.trim(), Some(&account.uuid))
             .await?
             .ok_or_else(|| format!("На Ely.by нет скина для «{}».", account.username)),
-        AccountKind::Microsoft => fetch_mojang_skin(client, account.username.trim())
-            .await?
-            .ok_or_else(|| format!("В профиле Mojang нет скина для «{}».", account.username)),
+        AccountKind::Microsoft => {
+            let uuid = account.uuid.trim();
+            if !uuid.is_empty() {
+                let sess_url = format!(
+                    "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"
+                );
+                if let Ok(Some(found)) = extract_skin_from_session_profile(client, &sess_url).await
+                {
+                    return Ok(found);
+                }
+            }
+            fetch_mojang_skin(client, account.username.trim())
+                .await?
+                .ok_or_else(|| format!("В профиле Mojang нет скина для «{}».", account.username))
+        }
         _ => Err("Для этого типа аккаунта нет удалённого скина.".to_string()),
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CatalogSkinItem {
+    pub id: String,
+    pub name: String,
+    pub texture_url: String,
+    pub skin_data_url: String,
+    pub variant: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkinCatalogPage {
+    pub items: Vec<CatalogSkinItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MineSkinListResponse {
+    #[serde(default)]
+    skins: Vec<MineSkinEntry>,
+    pagination: Option<MineSkinPagination>,
+}
+
+#[derive(Deserialize)]
+struct MineSkinEntry {
+    uuid: String,
+    #[serde(rename = "shortId", default)]
+    short_id: String,
+    name: Option<String>,
+    texture: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MineSkinPagination {
+    next: Option<MineSkinNext>,
+}
+
+#[derive(Deserialize)]
+struct MineSkinNext {
+    after: Option<String>,
+}
+
+fn sanitize_catalog_skin_name(raw_name: Option<&str>, short_id: &str) -> String {
+    if let Some(n) = raw_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if !n.eq_ignore_ascii_case("string") && !n.eq_ignore_ascii_case("null") {
+            return n.to_string();
+        }
+    }
+    let id_part = if short_id.trim().is_empty() {
+        "Skyline"
+    } else {
+        short_id.trim()
+    };
+    format!("Скин #{id_part}")
+}
+
+/// Fetches a page of community skins from MineSkin v2 + textures.minecraft.net
+/// (plus an optional direct player lookup if `query` looks like a Minecraft nickname).
+pub async fn search_online_skin_catalog(
+    client: &Client,
+    query: Option<&str>,
+    cursor: Option<&str>,
+    size: usize,
+) -> Result<SkinCatalogPage, String> {
+    let clamped_size = size.clamp(6, 24);
+    let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
+    let cursor_clean = cursor.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut url = format!("https://api.mineskin.org/v2/skins?size={clamped_size}");
+    if let Some(q) = q_clean {
+        url.push_str("&filter=");
+        url.push_str(&urlencoding::encode(q));
+    }
+    if let Some(c) = cursor_clean {
+        url.push_str("&after=");
+        url.push_str(&urlencoding::encode(c));
+    }
+
+    let is_valid_nick = q_clean.is_some_and(|n| {
+        n.len() >= 3
+            && n.len() <= 16
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }) && cursor_clean.is_none();
+
+    let catalog_fut = async {
+        let resp = client
+            .get(&url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| format!("Не удалось загрузить базу скинов: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Сервер базы скинов вернул HTTP {}", resp.status()));
+        }
+        let parsed: MineSkinListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка чтения базы скинов: {e}"))?;
+        Ok::<MineSkinListResponse, String>(parsed)
+    };
+
+    let (catalog_res, player_skin_opt) = if is_valid_nick {
+        let nick = q_clean.unwrap_or_default();
+        let (c_res, p_res) =
+            tokio::join!(catalog_fut, fetch_remote_skin_by_nickname(client, nick));
+        (c_res, p_res.ok().map(|p| (nick.to_string(), p)))
+    } else {
+        (catalog_fut.await, None)
+    };
+
+    let mut items: Vec<CatalogSkinItem> = Vec::new();
+    let mut seen_hashes = std::collections::HashSet::<String>::new();
+
+    if let Some((nick, (bytes, variant))) = player_skin_opt {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        items.push(CatalogSkinItem {
+            id: format!("player-{nick}"),
+            name: nick.clone(),
+            texture_url: format!("https://minotar.net/skin/{nick}"),
+            skin_data_url: format!("data:image/png;base64,{b64}"),
+            variant,
+            source: "Игрок (Mojang / Ely.by)".to_string(),
+        });
+    }
+
+    let parsed = catalog_res?;
+    let next_cursor = parsed.pagination.and_then(|p| p.next).and_then(|n| n.after);
+
+    let mut entries_to_fetch = Vec::new();
+    for entry in parsed.skins {
+        let Some(tex) = entry.texture.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if !seen_hashes.insert(tex.clone()) {
+            continue;
+        }
+        let name = sanitize_catalog_skin_name(entry.name.as_deref(), &entry.short_id);
+        entries_to_fetch.push((entry.uuid, name, tex));
+    }
+
+    let download_futs = entries_to_fetch.into_iter().map(|(uuid, name, tex)| async move {
+        let tex_url = format!("https://textures.minecraft.net/texture/{tex}");
+        let resp = client
+            .get(&tex_url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if validate_skin_png(&bytes).is_err() {
+            return None;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Some(CatalogSkinItem {
+            id: uuid,
+            name,
+            texture_url: tex_url,
+            skin_data_url: format!("data:image/png;base64,{b64}"),
+            variant: "classic".to_string(),
+            source: "MineSkin".to_string(),
+        })
+    });
+
+    let downloaded = futures::future::join_all(download_futs).await;
+    for item in downloaded.into_iter().flatten() {
+        items.push(item);
+    }
+
+    Ok(SkinCatalogPage { items, next_cursor })
 }
 
 pub fn clear_local_skin_file(skins_root: &Path, account: &mut Account) {
@@ -627,6 +891,27 @@ mod tests {
     fn validates_minecraft_skin_dimensions() {
         assert_eq!(validate_skin_png(&minimal_64x64_png()).unwrap(), (64, 64));
         assert!(validate_skin_png(b"not a png").is_err());
+    }
+
+    #[test]
+    fn sanitizes_mineskin_names_and_parses_pagination() {
+        assert_eq!(sanitize_catalog_skin_name(None, "ab12"), "Скин #ab12");
+        assert_eq!(sanitize_catalog_skin_name(Some("string"), "cd34"), "Скин #cd34");
+        assert_eq!(sanitize_catalog_skin_name(Some("  ShadowKnight  "), "ef56"), "ShadowKnight");
+
+        let sample = r#"{
+            "skins": [
+                {"uuid": "u1", "shortId": "s1", "name": "string", "texture": "hash1"},
+                {"uuid": "u2", "shortId": "s2", "name": "Dream", "texture": "hash2"}
+            ],
+            "pagination": { "next": { "after": "cursor_2" } }
+        }"#;
+        let parsed: MineSkinListResponse = serde_json::from_str(sample).unwrap();
+        assert_eq!(parsed.skins.len(), 2);
+        assert_eq!(
+            parsed.pagination.and_then(|p| p.next).and_then(|n| n.after).as_deref(),
+            Some("cursor_2")
+        );
     }
 
     #[test]

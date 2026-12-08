@@ -2,6 +2,7 @@ export type NavTab =
   | "home"
   | "profiles"
   | "mods"
+  | "skins"
   | "friends"
   | "accounts"
   | "customize"
@@ -41,6 +42,20 @@ export interface Account {
   skin_variant?: string | null;
   remote_user_id?: string | null;
   created_at: string;
+}
+
+export interface CatalogSkinItem {
+  id: string;
+  name: string;
+  texture_url: string;
+  skin_data_url: string;
+  variant: string;
+  source: string;
+}
+
+export interface SkinCatalogPage {
+  items: CatalogSkinItem[];
+  next_cursor: string | null;
 }
 
 export interface Instance {

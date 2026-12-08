@@ -33,6 +33,7 @@ import type {
   ModrinthVersion,
   PickedBackgroundDto,
   ServerAndCoopDto,
+  SkinCatalogPage,
   ThemeSettings,
 } from "./types";
 import {
@@ -633,6 +634,32 @@ export const api = {
       return invoke<AccountsMutationDto | null>("sync_account_skin", { accountId });
     }
     return null;
+  },
+
+  searchSkinCatalog: async (
+    query?: string | null,
+    cursor?: string | null,
+    size = 16
+  ): Promise<SkinCatalogPage> => {
+    if (isTauriRuntime()) {
+      return invoke<SkinCatalogPage>("search_skin_catalog", {
+        query: query ?? null,
+        cursor: cursor ?? null,
+        size,
+      });
+    }
+    return {
+      items: SKIN_PRESETS.map((p) => ({
+        id: p.id,
+        name: p.name,
+        texture_url: "",
+        skin_data_url:
+          typeof document !== "undefined" ? generatePresetSkinDataUrl(p) : "",
+        variant: p.variant,
+        source: "Skyline Studio",
+      })),
+      next_cursor: null,
+    };
   },
 
   pickAndSetSkin: async (accountId: string, variant: "classic" | "slim") => {
