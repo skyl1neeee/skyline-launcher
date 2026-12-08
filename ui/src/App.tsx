@@ -138,6 +138,7 @@ export function App() {
   const spotlightRef = useRef<HTMLDivElement | null>(null);
 
   const [config, setConfig] = useState<LauncherConfig | null>(null);
+  const [openSkinStudioOnAccounts, setOpenSkinStudioOnAccounts] = useState(false);
   const [customBgDataUrl, setCustomBgDataUrl] = useState<string | null>(null);
   const [javaInstallations, setJavaInstallations] = useState<JavaInstallation[]>([]);
   const [vanillaModsDir, setVanillaModsDir] = useState<string | null>(null);
@@ -793,6 +794,10 @@ export function App() {
                           showToast(String(e), true);
                         }
                       }}
+                      onOpenSkinStudio={() => {
+                        setOpenSkinStudioOnAccounts(true);
+                        setActiveTab("accounts");
+                      }}
                       onNavigate={setActiveTab}
                     />
                   )}
@@ -907,6 +912,8 @@ export function App() {
                       selectedAccountId={activeAccount?.id || null}
                       avatarDataUrls={avatarDataUrls}
                       skinDataUrls={skinDataUrls}
+                      initialOpenSkin={openSkinStudioOnAccounts}
+                      onConsumedInitialSkin={() => setOpenSkinStudioOnAccounts(false)}
                       onAccountsMutated={(dto) => {
                         setConfig(dto.config);
                         setAvatarDataUrls(dto.avatar_data_urls);

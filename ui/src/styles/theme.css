@@ -575,3 +575,93 @@ input[type="range"].studio-range::-webkit-slider-thumb {
   transform: translateY(-50%) scale(1.06);
 }
 
+/* Native <select> dark dropdown options */
+select.studio-input option,
+select.deck-input option {
+  background: #0e131d;
+  color: #f4f7fb;
+}
+
+/* Sidebar navigation hover polish */
+.sidebar-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.048) !important;
+  color: #f8fafc !important;
+}
+
+/* Editorial Section Headings & Page Headers */
+.page-kicker {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+
+.page-title {
+  font-family: var(--font-display);
+  margin: 4px 0 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #f8fafc;
+}
+
+.page-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.section-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+/* Subtle active scale for interactive controls */
+.studio-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Sleek glass segment control for sub-tabs & filters */
+.studio-tabs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(8, 11, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.38);
+}
+
+.studio-tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.studio-tab-item:hover:not(.active) {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.studio-tab-item.active {
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.2), rgba(var(--accent2-rgb), 0.08));
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: #f8fafc;
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.16);
+}
+

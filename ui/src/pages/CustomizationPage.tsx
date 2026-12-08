@@ -66,18 +66,8 @@ export function CustomizationPage({
         }}
       >
         <div>
-          <div
-            className="font-mono"
-            style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-          >
-            APPEARANCE & MATERIAL ENGINE
-          </div>
-          <h1
-            className="font-display"
-            style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
-          >
-            Кастомизация лаунчера
-          </h1>
+          <div className="page-kicker">APPEARANCE &amp; MATERIAL ENGINE</div>
+          <h1 className="page-title">Кастомизация лаунчера</h1>
         </div>
 
         <button

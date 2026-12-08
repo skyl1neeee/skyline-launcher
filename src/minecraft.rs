@@ -659,15 +659,26 @@ pub async fn build_java_launch_plan(
                 &tx,
                 LaunchProgress::Stage("Подготовка authlib-injector для Ely.by...".to_string()),
             );
-            let (injector_jar, prefetched_b64) =
-                ensure_authlib_injector(&client, &data_dir).await?;
-            jvm_extra_auth.push(format!(
-                "-javaagent:{}=https://account.ely.by/api/authlib-injector",
-                injector_jar.display()
-            ));
-            jvm_extra_auth.push(format!(
-                "-Dauthlibinjector.yggdrasil.prefetched={prefetched_b64}"
-            ));
+            match ensure_authlib_injector(&client, &data_dir).await {
+                Ok((injector_jar, prefetched_b64)) => {
+                    jvm_extra_auth.push(format!(
+                        "-javaagent:{}=https://account.ely.by/api/authlib-injector",
+                        injector_jar.display()
+                    ));
+                    jvm_extra_auth.push("-Dauthlibinjector.side=client".to_string());
+                    jvm_extra_auth.push(format!(
+                        "-Dauthlibinjector.yggdrasil.prefetched={prefetched_b64}"
+                    ));
+                }
+                Err(err) => {
+                    send_progress(
+                        &tx,
+                        LaunchProgress::Log(format!(
+                            "[Ely.by] authlib-injector недоступен ({err}) — скин применится через локальный пакет ресурсов."
+                        )),
+                    );
+                }
+            }
             "mojang"
         }
     };
@@ -838,7 +849,9 @@ pub async fn build_java_launch_plan(
         &data_dir,
         &inst_dir,
         &account,
+        &instance.mc_version,
         false,
+        None,
         Some(&tx),
     )
     .await;

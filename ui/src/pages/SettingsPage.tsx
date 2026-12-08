@@ -53,18 +53,8 @@ export function SettingsPage({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div>
-        <div
-          className="font-mono"
-          style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-        >
-          RUNTIME & INTERFACE PREFERENCES
-        </div>
-        <h1
-          className="font-display"
-          style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
-        >
-          Настройки и Java
-        </h1>
+        <div className="page-kicker">RUNTIME &amp; INTERFACE PREFERENCES</div>
+        <h1 className="page-title">Настройки и Java</h1>
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>

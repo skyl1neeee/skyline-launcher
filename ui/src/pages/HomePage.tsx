@@ -60,6 +60,7 @@ interface HomePageProps {
   onImportDiscoveredVersion?: (ver: DiscoveredVersion) => Promise<void>;
   onImportDiscoveredBuild?: (build: DiscoveredBuild) => Promise<void>;
   onPickAvatar?: (accountId: string) => Promise<void>;
+  onOpenSkinStudio?: () => void;
   onNavigate: (tab: NavTab) => void;
 }
 
@@ -88,6 +89,7 @@ export function HomePage({
   onImportDiscoveredVersion,
   onImportDiscoveredBuild,
   onPickAvatar,
+  onOpenSkinStudio,
   onNavigate,
 }: HomePageProps) {
   const enabledModsCount = installedMods.filter((m) => m.enabled).length;
@@ -583,8 +585,8 @@ export function HomePage({
                   <button
                     className="studio-btn"
                     style={{ padding: "4px 9px", fontSize: 11.5 }}
-                    onClick={() => onNavigate("accounts")}
-                    title="Открыть студию скинов"
+                    onClick={() => (onOpenSkinStudio ? onOpenSkinStudio() : onNavigate("accounts"))}
+                    title="Открыть настройки скина"
                   >
                     <Shirt size={12} color="#FF4D79" />
                     Скин

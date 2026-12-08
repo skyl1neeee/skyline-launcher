@@ -209,18 +209,8 @@ export function ModsPage({
         }}
       >
         <div>
-          <div
-            className="font-mono"
-            style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-          >
-            MODRINTH ECOSYSTEM & LOCAL MANAGER
-          </div>
-          <h1
-            className="font-display"
-            style={{ margin: "4px 0 0", fontSize: 23, fontWeight: 700 }}
-          >
-            Моды и дополнения
-          </h1>
+          <div className="page-kicker">MODRINTH ECOSYSTEM &amp; LOCAL MANAGER</div>
+          <h1 className="page-title">Моды и дополнения</h1>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>

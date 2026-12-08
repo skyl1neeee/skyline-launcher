@@ -392,37 +392,55 @@ pub async fn ensure_authlib_injector(
     Ok((jar_path, prefetched_b64))
 }
 
-const MS_CLIENT_ID: &str = "00000000402b5328";
+/// Official Microsoft/Mojang desktop OAuth client ID (used with Live OAuth 2.0 Authorization Code Flow).
+pub const MS_LIVE_CLIENT_ID: &str = "00000000402b5328";
+pub const MS_LIVE_REDIRECT_URI: &str = "https://login.live.com/oauth20_desktop.srf";
+pub const MS_LIVE_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MsDeviceCodeDto {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub expires_in: u64,
-    pub interval: u64,
+/// Builds the official Microsoft Live sign-in URL for the embedded WebView popup.
+pub fn ms_live_authorize_url() -> String {
+    format!(
+        "https://login.live.com/oauth20_authorize.srf?client_id={}&response_type=code&redirect_uri={}&scope={}&prompt=select_account",
+        MS_LIVE_CLIENT_ID,
+        urlencoding::encode(MS_LIVE_REDIRECT_URI),
+        urlencoding::encode(MS_LIVE_SCOPE)
+    )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MsPollDto {
-    /// "pending" | "authorized" | "expired"
-    pub status: String,
-    pub account: Option<Account>,
-    pub message: Option<String>,
-}
+/// Checks if a URL is the Microsoft OAuth desktop redirect URL and extracts the authorization `code` or error.
+pub fn parse_ms_redirect_url(url: &str) -> Option<Result<String, String>> {
+    if !url.starts_with(MS_LIVE_REDIRECT_URI) {
+        return None;
+    }
+    let query = url.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    let mut code: Option<String> = None;
+    let mut error: Option<String> = None;
+    let mut error_desc: Option<String> = None;
 
-#[derive(Debug, Deserialize)]
-struct MsDeviceCodeResp {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    expires_in: u64,
-    #[serde(default = "default_interval")]
-    interval: u64,
-}
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let val = urlencoding::decode(v)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| v.to_string());
+        match k {
+            "code" if !val.is_empty() => code = Some(val),
+            "error" if !val.is_empty() => error = Some(val),
+            "error_description" if !val.is_empty() => error_desc = Some(val),
+            _ => {}
+        }
+    }
 
-fn default_interval() -> u64 {
-    5
+    if let Some(c) = code {
+        return Some(Ok(c));
+    }
+    if error.is_some() || error_desc.is_some() {
+        let msg = error_desc.or(error).unwrap_or_else(|| "Отмена входа Microsoft".to_string());
+        return Some(Err(msg));
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,93 +478,41 @@ struct McLoginResp {
 }
 
 #[derive(Debug, Deserialize)]
+struct McSkinResp {
+    url: String,
+    #[serde(default)]
+    variant: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct McProfileResp {
     id: String,
     name: String,
+    #[serde(default)]
+    skins: Vec<McSkinResp>,
 }
 
-/// Starts Microsoft OAuth 2.0 Device Code Flow for Minecraft (Mojang) login.
-pub async fn ms_start_device_login(client: &reqwest::Client) -> Result<MsDeviceCodeDto, String> {
-    let resp = client
-        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode")
-        .form(&[
-            ("client_id", MS_CLIENT_ID),
-            ("scope", "XboxLive.signin offline_access"),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось подключиться к Microsoft OAuth: {e}"))?;
-
-    if !resp.status().is_success() {
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("Ошибка Microsoft OAuth: {txt}"));
-    }
-
-    let parsed: MsDeviceCodeResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("Некорректный ответ Microsoft devicecode: {e}"))?;
-
-    Ok(MsDeviceCodeDto {
-        device_code: parsed.device_code,
-        user_code: parsed.user_code,
-        verification_uri: parsed.verification_uri,
-        expires_in: parsed.expires_in,
-        interval: parsed.interval,
-    })
+/// Result of the Xbox Live → XSTS → Minecraft Services exchange.
+struct McSession {
+    access_token: String,
+    profile: McProfileResp,
 }
 
-/// Polls Microsoft OAuth token endpoint; on success, exchanges through Xbox Live -> XSTS -> Minecraft Services.
-pub async fn ms_poll_device_login(
+/// Exchanges a Microsoft access token for a Minecraft Java session (token + profile).
+async fn ms_exchange_for_minecraft(
     client: &reqwest::Client,
-    device_code: &str,
-) -> Result<MsPollDto, String> {
-    let resp = client
-        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
-        .form(&[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("client_id", MS_CLIENT_ID),
-            ("device_code", device_code),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка опроса токена Microsoft: {e}"))?;
-
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        if let Ok(err) = serde_json::from_str::<MsErrorResp>(&body) {
-            if err.error == "authorization_pending" || err.error == "slow_down" {
-                return Ok(MsPollDto {
-                    status: "pending".to_string(),
-                    account: None,
-                    message: None,
-                });
-            }
-            if err.error == "expired_token" {
-                return Ok(MsPollDto {
-                    status: "expired".to_string(),
-                    account: None,
-                    message: Some("Срок действия кода истёк, запросите новый".to_string()),
-                });
-            }
-            return Err(err.error_description.unwrap_or(err.error));
-        }
-        return Err(format!("Ошибка Microsoft token: {body}"));
-    }
-
-    let ms_tok: MsTokenResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("Некорректный JSON токена Microsoft: {e}"))?;
-
-    // 1. Xbox Live authenticate
-    let xbl_resp = client
+    ms_access_token: &str,
+) -> Result<McSession, String> {
+    // 1. Xbox Live authenticate (try raw token first; if 400/401, retry with d= prefix)
+    let mut xbl_resp = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .json(&serde_json::json!({
             "Properties": {
                 "AuthMethod": "RPS",
                 "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("d={}", ms_tok.access_token)
+                "RpsTicket": ms_access_token
             },
             "RelyingParty": "http://auth.xboxlive.com",
             "TokenType": "JWT"
@@ -554,6 +520,23 @@ pub async fn ms_poll_device_login(
         .send()
         .await
         .map_err(|e| format!("Ошибка Xbox Live: {e}"))?;
+
+    if matches!(xbl_resp.status().as_u16(), 400 | 401) {
+        xbl_resp = client
+            .post("https://user.auth.xboxlive.com/user/authenticate")
+            .json(&serde_json::json!({
+                "Properties": {
+                    "AuthMethod": "RPS",
+                    "SiteName": "user.auth.xboxlive.com",
+                    "RpsTicket": format!("d={ms_access_token}")
+                },
+                "RelyingParty": "http://auth.xboxlive.com",
+                "TokenType": "JWT"
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка Xbox Live: {e}"))?;
+    }
 
     if !xbl_resp.status().is_success() {
         let txt = xbl_resp.text().await.unwrap_or_default();
@@ -587,7 +570,14 @@ pub async fn ms_poll_device_login(
 
     if !xsts_resp.status().is_success() {
         let txt = xsts_resp.text().await.unwrap_or_default();
-        return Err(format!("XSTS отклонил вход (возможно, нет аккаунта Xbox): {txt}"));
+        let hint = if txt.contains("2148916233") {
+            "У этого аккаунта Microsoft нет профиля Xbox — создайте его на xbox.com."
+        } else if txt.contains("2148916238") {
+            "Детский аккаунт: добавьте его в семью Microsoft, чтобы разрешить Xbox."
+        } else {
+            "Не удалось получить токен XSTS."
+        };
+        return Err(format!("{hint} ({txt})"));
     }
     let xsts: XblResp = xsts_resp
         .json()
@@ -605,8 +595,9 @@ pub async fn ms_poll_device_login(
         .map_err(|e| format!("Ошибка входа в Minecraft Services: {e}"))?;
 
     if !mc_resp.status().is_success() {
+        let status = mc_resp.status();
         let txt = mc_resp.text().await.unwrap_or_default();
-        return Err(format!("Minecraft Services отклонил вход: {txt}"));
+        return Err(format!("Minecraft Services отклонил вход (HTTP {status}): {txt}"));
     }
     let mc_login: McLoginResp = mc_resp
         .json()
@@ -627,32 +618,151 @@ pub async fn ms_poll_device_login(
             "На этом аккаунте Microsoft не куплен Minecraft Java Edition: {txt}"
         ));
     }
-    let prof: McProfileResp = prof_resp
+    let profile: McProfileResp = prof_resp
         .json()
         .await
         .map_err(|e| format!("Некорректный профиль Minecraft: {e}"))?;
 
-    let account = Account {
-        id: Uuid::new_v4().to_string(),
+    Ok(McSession {
+        access_token: mc_login.access_token,
+        profile,
+    })
+}
+
+/// Downloads the active skin from a Minecraft profile into `<skins_dir>/<acc_id>.png`.
+async fn download_profile_skin(
+    client: &reqwest::Client,
+    profile: &McProfileResp,
+    skins_dir: &std::path::Path,
+    acc_id: &str,
+) -> Option<(String, String)> {
+    let active = profile
+        .skins
+        .iter()
+        .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
+        .or_else(|| profile.skins.first())?;
+    let resp = client.get(&active.url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    crate::skins::validate_skin_png(&bytes).ok()?;
+    std::fs::create_dir_all(skins_dir).ok()?;
+    let dest = skins_dir.join(format!("{acc_id}.png"));
+    std::fs::write(&dest, &bytes).ok()?;
+    let variant = if active.variant.eq_ignore_ascii_case("SLIM") {
+        "slim"
+    } else {
+        "classic"
+    };
+    Some((dest.to_string_lossy().to_string(), variant.to_string()))
+}
+
+/// Exchanges a Microsoft Live OAuth authorization code for a full Minecraft account.
+pub async fn ms_exchange_auth_code(
+    client: &reqwest::Client,
+    code: &str,
+    skins_dir: &std::path::Path,
+) -> Result<Account, String> {
+    let resp = client
+        .post("https://login.live.com/oauth20_token.srf")
+        .form(&[
+            ("client_id", MS_LIVE_CLIENT_ID),
+            ("code", code),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", MS_LIVE_REDIRECT_URI),
+            ("scope", MS_LIVE_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка обмена кода Microsoft Live: {e}"))?;
+
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let hint = serde_json::from_str::<MsErrorResp>(&body)
+            .ok()
+            .map(|e| e.error_description.unwrap_or(e.error))
+            .unwrap_or(body);
+        return Err(format!("Microsoft отклонил авторизацию: {hint}"));
+    }
+
+    let ms_tok: MsTokenResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный JSON токена Microsoft: {e}"))?;
+
+    let session = ms_exchange_for_minecraft(client, &ms_tok.access_token).await?;
+    let acc_id = Uuid::new_v4().to_string();
+    let skin = download_profile_skin(client, &session.profile, skins_dir, &acc_id).await;
+
+    Ok(Account {
+        id: acc_id,
         kind: AccountKind::Microsoft,
-        username: prof.name,
-        uuid: prof.id.replace('-', "").to_lowercase(),
+        username: session.profile.name,
+        uuid: session.profile.id.replace('-', "").to_lowercase(),
         ely_login: None,
-        access_token: Some(mc_login.access_token),
+        access_token: Some(session.access_token),
         client_token: ms_tok.refresh_token,
         avatar_path: None,
         avatar_url: None,
-        skin_path: None,
-        skin_variant: None,
+        skin_path: skin.as_ref().map(|s| s.0.clone()),
+        skin_variant: skin.map(|s| s.1),
         remote_user_id: None,
         created_at: Utc::now().to_rfc3339(),
-    };
-
-    Ok(MsPollDto {
-        status: "authorized".to_string(),
-        account: Some(account),
-        message: None,
     })
+}
+
+/// Makes sure a Microsoft account has a valid Minecraft access token before launching.
+/// Returns the (possibly refreshed) account. Uses the stored refresh token (`client_token`).
+pub async fn ms_validate_or_refresh(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<Account, String> {
+    if let Some(tok) = account.access_token.as_deref() {
+        if let Ok(resp) = client
+            .get("https://api.minecraftservices.com/minecraft/profile")
+            .bearer_auth(tok)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                return Ok(account.clone());
+            }
+        }
+    }
+
+    let refresh = account.client_token.as_deref().ok_or_else(|| {
+        "Сессия Mojang истекла. Войдите через Microsoft заново.".to_string()
+    })?;
+    let resp = client
+        .post("https://login.live.com/oauth20_token.srf")
+        .form(&[
+            ("client_id", MS_LIVE_CLIENT_ID),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("redirect_uri", MS_LIVE_REDIRECT_URI),
+            ("scope", MS_LIVE_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось обновить сессию Microsoft: {e}"))?;
+    if !resp.status().is_success() {
+        return Err("Сессия Mojang истекла. Войдите через Microsoft заново.".to_string());
+    }
+    let tok: MsTokenResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ обновления Microsoft: {e}"))?;
+    let session = ms_exchange_for_minecraft(client, &tok.access_token).await?;
+
+    let mut updated = account.clone();
+    updated.access_token = Some(session.access_token);
+    if tok.refresh_token.is_some() {
+        updated.client_token = tok.refresh_token;
+    }
+    updated.username = session.profile.name;
+    updated.uuid = session.profile.id.replace('-', "").to_lowercase();
+    Ok(updated)
 }
 
 /// Saves a local skin PNG to `<data_dir>/skins/<account_id>.png`, and if the account
@@ -707,6 +817,23 @@ pub async fn upload_or_save_minecraft_skin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_ms_live_redirect_urls() {
+        assert!(parse_ms_redirect_url("https://login.live.com/oauth20_authorize.srf").is_none());
+        let ok = parse_ms_redirect_url(
+            "https://login.live.com/oauth20_desktop.srf?code=M.C510_BAY.2.U.abc-123&lc=1049",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok, "M.C510_BAY.2.U.abc-123");
+        let err = parse_ms_redirect_url(
+            "https://login.live.com/oauth20_desktop.srf?error=access_denied&error_description=User%20cancelled",
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err, "User cancelled");
+    }
 
     #[test]
     fn offline_uuid_matches_minecraft_standard() {

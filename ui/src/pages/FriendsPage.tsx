@@ -486,18 +486,10 @@ export function FriendsPage({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div>
-        <div
-          className="font-mono"
-          style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-        >
+        <div className="page-kicker">
           ВСТРОЕННЫЙ СЕРВЕР + IROH P2P QUIC + UPNP · БЕЗ RADMIN VPN И HAMACHI
         </div>
-        <h1
-          className="font-display"
-          style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
-        >
-          Сервер, друзья и совместная игра
-        </h1>
+        <h1 className="page-title">Сервер, друзья и совместная игра</h1>
       </div>
 
       {/* Host Server & Join P2P Tunnels */}
@@ -528,11 +520,11 @@ export function FriendsPage({
           </div>
 
           {/* Mode tabs: Built-in Server vs Existing LAN World */}
-          <div style={{ display: "flex", gap: 6, marginTop: 12 }}>
+          <div className="studio-tabs-pill" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", marginTop: 12 }}>
             <button
               type="button"
-              className={`studio-btn ${hostMode === "server" ? "studio-btn-jade" : ""}`}
-              style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+              className={`studio-tab-item ${hostMode === "server" ? "active" : ""}`}
+              style={{ justifyContent: "center" }}
               disabled={serverState.active || serverState.starting}
               onClick={() => setHostMode("server")}
             >
@@ -541,8 +533,8 @@ export function FriendsPage({
             </button>
             <button
               type="button"
-              className={`studio-btn ${hostMode === "lan" ? "studio-btn-jade" : ""}`}
-              style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+              className={`studio-tab-item ${hostMode === "lan" ? "active" : ""}`}
+              style={{ justifyContent: "center" }}
               disabled={serverState.active || serverState.starting}
               onClick={() => setHostMode("lan")}
             >

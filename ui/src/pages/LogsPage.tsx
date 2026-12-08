@@ -75,18 +75,8 @@ export function LogsPage({
         }}
       >
         <div>
-          <div
-            className="font-mono"
-            style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-          >
-            RUNTIME TELEMETRY
-          </div>
-          <h1
-            className="font-display"
-            style={{ margin: "4px 0 0", fontSize: 23, fontWeight: 700 }}
-          >
-            Консоль и прогресс загрузки
-          </h1>
+          <div className="page-kicker">RUNTIME TELEMETRY</div>
+          <h1 className="page-title">Консоль и прогресс загрузки</h1>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -155,35 +145,26 @@ export function LogsPage({
       )}
 
       {/* Filter Toolbar */}
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        {(
-          [
-            { id: "all", label: "Все" },
-            { id: "launcher", label: "Лаунчер" },
-            { id: "errors", label: "Ошибки" },
-          ] as const
-        ).map((f) => (
-          <button
-            key={f.id}
-            className="studio-btn"
-            onClick={() => setFilterMode(f.id)}
-            style={{
-              padding: "7px 12px",
-              fontSize: 12,
-              background:
-                filterMode === f.id
-                  ? "rgba(var(--accent-rgb), 0.14)"
-                  : "rgba(255,255,255,0.04)",
-              borderColor:
-                filterMode === f.id
-                  ? "rgba(var(--accent-rgb), 0.45)"
-                  : "rgba(255,255,255,0.08)",
-              color: filterMode === f.id ? "var(--accent)" : "var(--text-secondary)",
-            }}
-          >
-            {f.label}
-          </button>
-        ))}
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="studio-tabs-pill">
+          {(
+            [
+              { id: "all", label: "Все" },
+              { id: "launcher", label: "Лаунчер" },
+              { id: "errors", label: "Ошибки" },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              className={`studio-tab-item ${filterMode === f.id ? "active" : ""}`}
+              onClick={() => setFilterMode(f.id)}
+              style={{ padding: "6px 12px", fontSize: 12 }}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
 
         <div style={{ flex: 1, position: "relative" }}>
           <Search

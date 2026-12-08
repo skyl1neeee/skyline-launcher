@@ -188,6 +188,9 @@ pub struct LauncherConfig {
     pub friends: Vec<FriendEntry>,
     #[serde(default)]
     pub favorite_friend_ids: Vec<String>,
+    /// Azure application (client) ID used for Microsoft / Mojang sign-in.
+    #[serde(default)]
+    pub ms_client_id: Option<String>,
 }
 
 impl Default for LauncherConfig {
@@ -207,6 +210,7 @@ impl Default for LauncherConfig {
             theme: ThemeSettings::default(),
             friends: Vec::new(),
             favorite_friend_ids: Vec::new(),
+            ms_client_id: None,
         }
     }
 }

@@ -76,16 +76,10 @@ export function ProfilesPage({
         }}
       >
         <div>
-          <div
-            className="font-mono"
-            style={{ fontSize: 10.5, letterSpacing: "0.14em", color: "var(--accent)" }}
-          >
+          <div className="page-kicker">
             DUAL ENGINE · JAVA EDITION &amp; HORIZON RUST
           </div>
-          <h1
-            className="font-display"
-            style={{ margin: "4px 0 0", fontSize: 24, fontWeight: 700 }}
-          >
+          <h1 className="page-title">
             Версии, движки и сборки Minecraft
           </h1>
         </div>

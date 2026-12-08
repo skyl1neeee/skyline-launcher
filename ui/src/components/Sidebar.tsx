@@ -85,13 +85,14 @@ export function Sidebar({
                 key={item.id}
                 onClick={() => onSelectTab(item.id)}
                 data-cursor="pointer"
+                className={active ? undefined : "sidebar-nav-btn"}
                 style={{
                   position: "relative",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   width: "100%",
-                  padding: "8.5px 12px",
+                  padding: "9px 12px",
                   borderRadius: 11,
                   border: "none",
                   background: "transparent",
@@ -100,7 +101,7 @@ export function Sidebar({
                   fontWeight: active ? 600 : 500,
                   fontFamily: "var(--font-sans)",
                   textAlign: "left",
-                  transition: "color 0.2s ease",
+                  transition: "color 0.2s ease, background 0.2s ease",
                 }}
               >
                 {active && (
@@ -118,7 +119,20 @@ export function Sidebar({
                         "inset 0 1px 0 rgba(255,255,255,0.28), 0 6px 18px rgba(var(--accent-rgb), 0.16)",
                       zIndex: 0,
                     }}
-                  />
+                  >
+                    <span
+                      style={{
+                        position: "absolute",
+                        left: 4,
+                        top: 7,
+                        bottom: 7,
+                        width: 3,
+                        borderRadius: 999,
+                        background: "var(--accent)",
+                        boxShadow: "0 0 10px var(--accent)",
+                      }}
+                    />
+                  </motion.div>
                 )}
                 <span
                   style={{

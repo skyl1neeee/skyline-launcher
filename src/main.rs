@@ -15,11 +15,13 @@ mod server;
 mod skins;
 
 use crate::auth::{
-    ms_poll_device_login, ms_start_device_login, upload_or_save_minecraft_skin, MsDeviceCodeDto,
+    ms_exchange_auth_code, ms_live_authorize_url, ms_validate_or_refresh, parse_ms_redirect_url,
+    upload_or_save_minecraft_skin,
 };
+use tauri::Manager;
 use crate::skins::{
     clear_local_skin_file, collect_skin_data_urls, fetch_remote_skin_by_nickname,
-    normalize_skin_variant, skins_dir,
+    fetch_skin_for_account, normalize_skin_variant, skins_dir, validate_skin_png,
 };
 
 use auth::{
@@ -446,6 +448,26 @@ async fn login_ely(
     let client = state.http.clone();
     match ely_authenticate(&client, &login, &password, totp_code.as_deref(), None).await {
         Ok(mut acc) => {
+            // Best-effort download of Ely.by skin immediately upon login so avatar & skin appear right away
+            let sdir = {
+                state
+                    .config
+                    .lock()
+                    .map(|c| skins_dir(&c.data_dir))
+                    .ok()
+            };
+            if let Some(sdir) = sdir {
+                if let Ok((bytes, variant)) = fetch_skin_for_account(&client, &acc).await {
+                    if validate_skin_png(&bytes).is_ok() && std::fs::create_dir_all(&sdir).is_ok() {
+                        let dest = sdir.join(format!("{}.png", acc.id));
+                        if std::fs::write(&dest, &bytes).is_ok() {
+                            acc.skin_path = Some(dest.to_string_lossy().to_string());
+                            acc.skin_variant = Some(variant);
+                        }
+                    }
+                }
+            }
+
             let mut cfg = state
                 .config
                 .lock()
@@ -456,8 +478,10 @@ async fn login_ely(
                 .find(|a| a.kind == AccountKind::ElyBy && a.uuid == acc.uuid)
             {
                 acc.avatar_path = prev.avatar_path.clone();
-                acc.skin_path = prev.skin_path.clone();
-                acc.skin_variant = prev.skin_variant.clone();
+                if acc.skin_path.is_none() {
+                    acc.skin_path = prev.skin_path.clone();
+                    acc.skin_variant = prev.skin_variant.clone();
+                }
             }
             cfg.accounts
                 .retain(|a| !(a.kind == AccountKind::ElyBy && a.uuid == acc.uuid));
@@ -759,59 +783,174 @@ fn clear_account_skin(
 }
 
 #[tauri::command]
-async fn ms_start_login(state: State<'_, AppState>) -> Result<MsDeviceCodeDto, String> {
-    ms_start_device_login(&state.http)
-        .await
-        .map_err(|e| e.to_string())
-}
+async fn ms_interactive_login(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AccountsMutationDto, String> {
+    // Close any leftover login popup windows first
+    for (lbl, win) in app.webview_windows() {
+        if lbl.starts_with("ms-login-") {
+            let _ = win.close();
+        }
+    }
 
-#[derive(Serialize)]
-struct MsPollResultDto {
-    status: String,
-    accounts: Option<AccountsMutationDto>,
-    message: Option<String>,
+    let auth_url = tauri::Url::parse(&ms_live_authorize_url())
+        .map_err(|e| format!("Некорректный URL Microsoft OAuth: {e}"))?;
+    let label = format!("ms-login-{}", uuid::Uuid::new_v4().simple());
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+
+    let tx_nav = tx_slot.clone();
+    let app_nav = app.clone();
+    let label_nav = label.clone();
+
+    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::External(auth_url))
+        .title("Вход в Mojang / Microsoft")
+        .inner_size(500.0, 680.0)
+        .center()
+        .resizable(true)
+        .on_navigation(move |u| {
+            if let Some(res) = parse_ms_redirect_url(u.as_str()) {
+                if let Ok(mut guard) = tx_nav.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(res);
+                    }
+                }
+                let app_c = app_nav.clone();
+                let lbl_c = label_nav.clone();
+                std::thread::spawn(move || {
+                    if let Some(w) = app_c.get_webview_window(&lbl_c) {
+                        let _ = w.close();
+                    }
+                });
+                return false;
+            }
+            true
+        })
+        .build()
+        .map_err(|e| format!("Не удалось открыть окно входа Microsoft: {e}"))?;
+
+    let tx_close = tx_slot.clone();
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            if let Ok(mut guard) = tx_close.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(Err("Окно входа Microsoft было закрыто.".to_string()));
+                }
+            }
+        }
+    });
+
+    // Fallback URL poll every 350ms in case client-side redirect skips on_navigation
+    let tx_poll = tx_slot.clone();
+    let app_poll = app.clone();
+    let label_poll = label.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let done = tx_poll.lock().map(|g| g.is_none()).unwrap_or(true);
+            if done {
+                break;
+            }
+            if let Some(w) = app_poll.get_webview_window(&label_poll) {
+                if let Ok(cur) = w.url() {
+                    if let Some(res) = parse_ms_redirect_url(cur.as_str()) {
+                        if let Ok(mut guard) = tx_poll.lock() {
+                            if let Some(sender) = guard.take() {
+                                let _ = sender.send(res);
+                            }
+                        }
+                        let _ = w.close();
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    });
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(300), rx)
+        .await
+        .map_err(|_| "Время ожидания входа Microsoft истекло (5 мин).".to_string())?
+        .map_err(|_| "Вход Microsoft прерван.".to_string())??;
+
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.close();
+    }
+
+    let (client, sdir) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (state.http.clone(), skins_dir(&cfg.data_dir))
+    };
+
+    let mut acc = ms_exchange_auth_code(&client, &code, &sdir).await?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(prev) = cfg
+        .accounts
+        .iter()
+        .find(|a| a.kind == AccountKind::Microsoft && a.uuid == acc.uuid)
+    {
+        acc.avatar_path = prev.avatar_path.clone();
+        if acc.skin_path.is_none() {
+            acc.skin_path = prev.skin_path.clone();
+            acc.skin_variant = prev.skin_variant.clone();
+        }
+    }
+    cfg.accounts
+        .retain(|a| !(a.kind == AccountKind::Microsoft && a.uuid == acc.uuid));
+    cfg.selected_account_id = Some(acc.id.clone());
+    cfg.accounts.push(acc);
+    save_config(&cfg)?;
+    Ok(accounts_mutation_dto(&cfg))
 }
 
 #[tauri::command]
-async fn ms_poll_login(
+async fn sync_account_skin(
     state: State<'_, AppState>,
-    device_code: String,
-) -> Result<MsPollResultDto, String> {
-    let res = ms_poll_device_login(&state.http, &device_code)
-        .await
-        .map_err(|e| e.to_string())?;
-    if res.status == "authorized" {
-        if let Some(mut acc) = res.account {
-            let mut cfg = state
-                .config
-                .lock()
-                .map_err(|_| "Ошибка блокировки".to_string())?;
-            if let Some(prev) = cfg
-                .accounts
-                .iter()
-                .find(|a| a.kind == AccountKind::Microsoft && a.uuid == acc.uuid)
-            {
-                acc.avatar_path = prev.avatar_path.clone();
-                acc.skin_path = prev.skin_path.clone();
-                acc.skin_variant = prev.skin_variant.clone();
-            }
-            cfg.accounts
-                .retain(|a| !(a.kind == AccountKind::Microsoft && a.uuid == acc.uuid));
-            cfg.selected_account_id = Some(acc.id.clone());
-            cfg.accounts.push(acc);
-            save_config(&cfg)?;
-            return Ok(MsPollResultDto {
-                status: "authorized".to_string(),
-                accounts: Some(accounts_mutation_dto(&cfg)),
-                message: None,
-            });
-        }
+    account_id: String,
+) -> Result<Option<AccountsMutationDto>, String> {
+    let (client, sdir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), skins_dir(&cfg.data_dir), found)
+    };
+
+    let Ok((png_bytes, variant)) = fetch_skin_for_account(&client, &acc).await else {
+        return Ok(None);
+    };
+    validate_skin_png(&png_bytes)?;
+    std::fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
+    let dest = sdir.join(format!("{}.png", acc.id));
+    std::fs::write(&dest, &png_bytes).map_err(|e| e.to_string())?;
+    acc.skin_path = Some(dest.to_string_lossy().to_string());
+    acc.skin_variant = Some(variant);
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
     }
-    Ok(MsPollResultDto {
-        status: res.status,
-        accounts: None,
-        message: res.message,
-    })
+    save_config(&cfg)?;
+    Ok(Some(accounts_mutation_dto(&cfg)))
 }
 
 #[tauri::command]
@@ -1405,6 +1544,30 @@ async fn launch_instance(
                     emit_ev(LaunchEventDto::Finished {
                         ok: false,
                         message: e.to_string(),
+                    });
+                    launching_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        } else if account.kind == AccountKind::Microsoft {
+            emit_ev(LaunchEventDto::Stage {
+                stage: "Проверка сессии Mojang...".to_string(),
+            });
+            match ms_validate_or_refresh(&client, &account).await {
+                Ok(updated) => {
+                    if let Ok(mut cfg) = config_arc.lock() {
+                        if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
+                            *slot = updated.clone();
+                            let _ = save_config(&cfg);
+                        }
+                    }
+                    let _ = app.emit("account-updated", &updated);
+                    updated
+                }
+                Err(e) => {
+                    emit_ev(LaunchEventDto::Finished {
+                        ok: false,
+                        message: e,
                     });
                     launching_flag.store(false, Ordering::SeqCst);
                     return;
@@ -2351,8 +2514,8 @@ fn main() {
             delete_account,
             pick_account_avatar,
             clear_account_avatar_cmd,
-            ms_start_login,
-            ms_poll_login,
+            ms_interactive_login,
+            sync_account_skin,
             pick_and_set_skin,
             fetch_skin_by_nickname,
             set_skin_from_data_url,

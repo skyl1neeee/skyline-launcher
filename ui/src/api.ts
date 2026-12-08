@@ -597,32 +597,9 @@ export const api = {
     return previewMutationDto();
   },
 
-  msStartLogin: async () => {
+  msInteractiveLogin: async (): Promise<AccountsMutationDto> => {
     if (isTauriRuntime()) {
-      return invoke<{
-        device_code: string;
-        user_code: string;
-        verification_uri: string;
-        expires_in: number;
-        interval: number;
-      }>("ms_start_login");
-    }
-    return {
-      device_code: "preview-device-code",
-      user_code: "SKY7-LM9Q",
-      verification_uri: "https://www.microsoft.com/link",
-      expires_in: 900,
-      interval: 5,
-    };
-  },
-
-  msPollLogin: async (deviceCode: string) => {
-    if (isTauriRuntime()) {
-      return invoke<{
-        status: string;
-        accounts: AccountsMutationDto | null;
-        message: string | null;
-      }>("ms_poll_login", { deviceCode });
+      return invoke<AccountsMutationDto>("ms_interactive_login");
     }
     const store = getPreviewStore();
     const id = `acc-ms-${Date.now()}`;
@@ -645,12 +622,17 @@ export const api = {
       },
     ];
     store.config.selected_account_id = id;
-    store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[4]);
-    return {
-      status: "authorized",
-      accounts: previewMutationDto(),
-      message: null,
-    };
+    if (typeof document !== "undefined") {
+      store.skinDataUrls[id] = generatePresetSkinDataUrl(SKIN_PRESETS[4]);
+    }
+    return previewMutationDto();
+  },
+
+  syncAccountSkin: async (accountId: string): Promise<AccountsMutationDto | null> => {
+    if (isTauriRuntime()) {
+      return invoke<AccountsMutationDto | null>("sync_account_skin", { accountId });
+    }
+    return null;
   },
 
   pickAndSetSkin: async (accountId: string, variant: "classic" | "slim") => {

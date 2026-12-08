@@ -82,6 +82,8 @@ export function SwipeCardDeck({
 
   if (cards.length === 0) return null;
 
+  const single = cards.length <= 1;
+
   return (
     <div
       data-testid="swipe-card-deck"
@@ -97,6 +99,7 @@ export function SwipeCardDeck({
       }}
     >
       {/* Quick Category Strip above Deck for direct 1-click jumping */}
+      {!single && (
       <div
         role="tablist"
         aria-label="Разделы аккаунтов и скинов"
@@ -146,6 +149,7 @@ export function SwipeCardDeck({
           );
         })}
       </div>
+      )}
 
       {/* Main 3D Carousel Stage */}
       <div
@@ -153,15 +157,16 @@ export function SwipeCardDeck({
           position: "relative",
           width: "100%",
           maxWidth: 980,
-          minHeight: 516,
+          minHeight: single ? 450 : 516,
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           overflow: "hidden",
-          padding: "4px 46px",
+          padding: single ? "4px 12px" : "4px 46px",
         }}
       >
         {/* Left Nav Arrow */}
+        {!single && (
         <button
           type="button"
           onClick={goPrev}
@@ -171,8 +176,10 @@ export function SwipeCardDeck({
         >
           <ChevronLeft size={20} />
         </button>
+        )}
 
         {/* Right Nav Arrow */}
+        {!single && (
         <button
           type="button"
           onClick={goNext}
@@ -182,6 +189,7 @@ export function SwipeCardDeck({
         >
           <ChevronRight size={20} />
         </button>
+        )}
 
         {/* Cards Stack with Adjacent 3D Peek */}
         <div
@@ -270,6 +278,7 @@ export function SwipeCardDeck({
                   }}
                 >
                   {/* Subtle top-right slide counter */}
+                  {!single && (
                   <div
                     className="font-mono"
                     style={{
@@ -286,6 +295,7 @@ export function SwipeCardDeck({
                   >
                     {idx + 1} / {cards.length}
                   </div>
+                  )}
 
                   {/* Brand Emblem + Label in Curved Header */}
                   <div
@@ -407,6 +417,7 @@ export function SwipeCardDeck({
                     </p>
 
                     {/* Pagination Dots Directly Underneath Subtitle */}
+                    {!single && (
                     <div
                       style={{
                         display: "flex",
@@ -446,6 +457,7 @@ export function SwipeCardDeck({
                         );
                       })}
                     </div>
+                    )}
                   </div>
 
                   {/* Card Main Content */}

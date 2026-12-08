@@ -1143,17 +1143,6 @@ pub async fn launch_horizon_instance(
         }
     }
 
-    // Write player name & apply custom/remote skin (resource pack + Horizon native skin files)
-    crate::skins::prepare_skin_for_launch(
-        client,
-        &data_dir,
-        &inst_dir,
-        &account,
-        true,
-        Some(&tx),
-    )
-    .await;
-
     // Find prepared resources folder
     let mc_ver = &instance.mc_version;
     let res_path = {
@@ -1185,6 +1174,19 @@ pub async fn launch_horizon_instance(
                 .join(mc_ver)
         }
     };
+
+    // Write player name & apply custom/remote skin into Horizon's prepared player textures + pack
+    crate::skins::prepare_skin_for_launch(
+        client,
+        &data_dir,
+        &inst_dir,
+        &account,
+        mc_ver,
+        true,
+        Some(&res_path),
+        Some(&tx),
+    )
+    .await;
 
     send(LaunchProgress::Stage(
         "Запуск Horizon (Minecraft на Rust)...".to_string(),

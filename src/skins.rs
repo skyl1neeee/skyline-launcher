@@ -224,7 +224,7 @@ async fn fetch_ely_skin(
             if let Ok(bytes) = resp.bytes().await {
                 let vec = bytes.to_vec();
                 if validate_skin_png(&vec).is_ok() {
-                    return Ok(Some((vec, "classic".to_string()));
+                    return Ok(Some((vec, "classic".to_string())));
                 }
             }
         }
@@ -232,21 +232,22 @@ async fn fetch_ely_skin(
     Ok(None)
 }
 
-/// Saves a validated PNG skin locally for the account and cleans up any broken path.
-pub fn save_local_skin_file(
-    skins_root: &Path,
-    account: &mut Account,
-    png_bytes: &[u8],
-    variant: &str,
-) -> Result<PathBuf, String> {
-    validate_skin_png(png_bytes)?;
-    let norm = normalize_skin_variant(variant);
-    std::fs::create_dir_all(skins_root).map_err(|e| format!("Не удалось создать папку skins: {e}"))?;
-    let dest = skins_root.join(format!("{}.png", account.id));
-    std::fs::write(&dest, png_bytes).map_err(|e| format!("Не удалось сохранить скин: {e}"))?;
-    account.skin_path = Some(dest.to_string_lossy().to_string());
-    account.skin_variant = Some(norm.to_string());
-    Ok(dest)
+/// Fetches the skin that belongs to a launcher account:
+/// Ely.by accounts use only the Ely.by skin system (never a Mojang namesake),
+/// Microsoft accounts use their own Mojang profile skin.
+pub async fn fetch_skin_for_account(
+    client: &Client,
+    account: &Account,
+) -> Result<(Vec<u8>, String), String> {
+    match account.kind {
+        AccountKind::ElyBy => fetch_ely_skin(client, account.username.trim())
+            .await?
+            .ok_or_else(|| format!("На Ely.by нет скина для «{}».", account.username)),
+        AccountKind::Microsoft => fetch_mojang_skin(client, account.username.trim())
+            .await?
+            .ok_or_else(|| format!("В профиле Mojang нет скина для «{}».", account.username)),
+        _ => Err("Для этого типа аккаунта нет удалённого скина.".to_string()),
+    }
 }
 
 pub fn clear_local_skin_file(skins_root: &Path, account: &mut Account) {
@@ -259,15 +260,76 @@ pub fn clear_local_skin_file(skins_root: &Path, account: &mut Account) {
     account.skin_variant = None;
 }
 
-/// Builds/updates `<inst_dir>/resourcepacks/skyline-skin.zip` containing overrides for all 9 modern
-/// default player skins (`wide/` and `slim/`) plus legacy `steve.png`/`alex.png`, enables it in
-/// `options.txt`, and for Horizon Rust also writes native `skin.png`, `skins/`, and `horizon-player.txt`.
+fn parse_mc_version_tuple(mc_version: &str) -> (u32, u32, u32) {
+    let clean = mc_version.trim();
+    let mut parts = clean
+        .split(['.', '-', '_', '+'])
+        .filter_map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok());
+    let major = parts.next().unwrap_or(1);
+    let minor = parts.next().unwrap_or(21);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch)
+}
+
+/// Returns the Minecraft resource pack `pack_format` for the given game version.
+pub fn pack_format_for_mc_version(mc_version: &str) -> u32 {
+    let (major, minor, patch) = parse_mc_version_tuple(mc_version);
+    if major >= 26 {
+        return 75;
+    }
+    if major > 1 {
+        return 75;
+    }
+    match minor {
+        21 => match patch {
+            11..=u32::MAX => 75,
+            9 | 10 => 69,
+            7 | 8 => 64,
+            6 => 63,
+            5 => 55,
+            4 => 46,
+            2 | 3 => 42,
+            _ => 34,
+        },
+        20 => match patch {
+            5 | 6 => 32,
+            3 | 4 => 22,
+            2 => 18,
+            _ => 15,
+        },
+        19 => match patch {
+            4 => 13,
+            3 => 12,
+            _ => 9,
+        },
+        18 => 8,
+        17 => 7,
+        16 => if patch >= 2 { 6 } else { 5 },
+        15 => 5,
+        13 | 14 => 4,
+        11 | 12 => 3,
+        9 | 10 => 2,
+        _ => 1,
+    }
+}
+
+/// Versions 1.12.2 and older expect `"skyline-skin.zip"` (without `file/`) in `options.txt`.
+pub fn is_legacy_resource_pack_options(mc_version: &str) -> bool {
+    let (major, minor, _) = parse_mc_version_tuple(mc_version);
+    major == 1 && minor <= 12
+}
+
+/// Builds/updates `<inst_dir>/resourcepacks/skyline-skin.zip` with exact `pack_format` for `mc_version`,
+/// enables it in `options.txt`, and for Horizon Rust also patches the prepared player textures
+/// (backing up originals safely into `.skyline-orig`).
 pub async fn prepare_skin_for_launch(
     client: &Client,
     data_dir: &Path,
     inst_dir: &Path,
     account: &Account,
+    mc_version: &str,
     is_horizon: bool,
+    horizon_res_path: Option<&Path>,
     tx: Option<&Sender<LaunchProgress>>,
 ) {
     let log = |msg: String| {
@@ -276,30 +338,35 @@ pub async fn prepare_skin_for_launch(
         }
     };
 
-    // Determine whether we have local skin bytes (or should auto-fetch for Horizon Rust).
+    // Determine whether we have local skin bytes (or should auto-fetch from the account's skin service).
     let mut skin_data: Option<(Vec<u8>, String)> = None;
 
-    if let Some(ref sp) = account.skin_path {
-        if let Ok(bytes) = std::fs::read(sp) {
-            if validate_skin_png(&bytes).is_ok() {
-                let variant = account
-                    .skin_variant
-                    .as_deref()
-                    .map(normalize_skin_variant)
-                    .unwrap_or("classic")
-                    .to_string();
-                skin_data = Some((bytes, variant));
+    // Microsoft accounts on Java use the real Mojang session, so the game shows the profile skin natively
+    // unless no network session is desired; actually Mojang native Java already loads skin via sessionserver.
+    let native_session = account.kind == AccountKind::Microsoft && !is_horizon;
+
+    if !native_session {
+        if let Some(ref sp) = account.skin_path {
+            if let Ok(bytes) = std::fs::read(sp) {
+                if validate_skin_png(&bytes).is_ok() {
+                    let variant = account
+                        .skin_variant
+                        .as_deref()
+                        .map(normalize_skin_variant)
+                        .unwrap_or("classic")
+                        .to_string();
+                    skin_data = Some((bytes, variant));
+                }
             }
         }
     }
 
-    // For Horizon Rust (which doesn't run Java authlib-injector), auto-fetch Ely.by / Mojang skin if no local PNG exists.
+    // Ely.by (Java + Horizon) and Microsoft (Horizon): fetch account's own skin and cache locally
     if skin_data.is_none()
-        && is_horizon
-        && matches!(account.kind, AccountKind::ElyBy | AccountKind::Microsoft)
+        && (account.kind == AccountKind::ElyBy || (is_horizon && account.kind == AccountKind::Microsoft))
     {
         let cache_file = skins_dir(data_dir).join(format!("{}-remote-cache.png", account.id));
-        if let Ok((bytes, variant)) = fetch_remote_skin_by_nickname(client, &account.username).await {
+        if let Ok((bytes, variant)) = fetch_skin_for_account(client, account).await {
             let _ = std::fs::create_dir_all(skins_dir(data_dir));
             let _ = std::fs::write(&cache_file, &bytes);
             skin_data = Some((bytes, variant));
@@ -318,13 +385,16 @@ pub async fn prepare_skin_for_launch(
                 &variant,
                 &account.username,
                 &account.uuid,
+                mc_version,
                 is_horizon,
+                horizon_res_path,
             ) {
                 Ok(()) => {
                     log(format!(
-                        "[Скин] Применён скин игрока {} (модель: {}, режим: {}).",
+                        "[Скин] Применён скин игрока {} (модель: {}, версия: {}, режим: {}).",
                         account.username,
                         variant,
+                        mc_version,
                         if is_horizon { "Horizon Rust" } else { "Java Edition" }
                     ));
                 }
@@ -334,14 +404,15 @@ pub async fn prepare_skin_for_launch(
             }
         }
         None => {
-            // Remove stale skyline-skin.zip so default / Mojang / Ely.by textures work cleanly
             let _ = apply_skin_pack_to_instance(
                 inst_dir,
                 None,
                 "classic",
                 &account.username,
                 &account.uuid,
+                mc_version,
                 is_horizon,
+                horizon_res_path,
             );
         }
     }
@@ -350,10 +421,12 @@ pub async fn prepare_skin_for_launch(
 pub fn apply_skin_pack_to_instance(
     inst_dir: &Path,
     skin_png: Option<&[u8]>,
-    variant: &str,
+    _variant: &str,
     username: &str,
-    uuid: &str,
+    _uuid: &str,
+    mc_version: &str,
     is_horizon: bool,
+    horizon_res_path: Option<&Path>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(inst_dir).map_err(|e| e.to_string())?;
     let rp_dir = inst_dir.join("resourcepacks");
@@ -362,57 +435,98 @@ pub fn apply_skin_pack_to_instance(
 
     if let Some(png_bytes) = skin_png {
         std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
-        write_skin_resource_pack(&pack_path, png_bytes)?;
-        update_options_resource_packs(&options_path, true)?;
+        write_skin_resource_pack(&pack_path, png_bytes, mc_version)?;
+        update_options_resource_packs(&options_path, true, mc_version)?;
 
         if is_horizon {
-            let norm_variant = normalize_skin_variant(variant);
-            let direct_skin = inst_dir.join("skin.png");
-            let _ = std::fs::write(&direct_skin, png_bytes);
-
-            let inst_skins = inst_dir.join("skins");
-            let _ = std::fs::create_dir_all(&inst_skins);
-            let _ = std::fs::write(inst_skins.join(format!("{username}.png")), png_bytes);
-            let _ = std::fs::write(inst_skins.join(format!("{uuid}.png")), png_bytes);
-
-            let player_txt = format!(
-                "name:{username}\nuuid:{uuid}\nskin:{}\nskin_model:{norm_variant}\n",
-                direct_skin.display()
+            // Keep horizon-player.txt strictly in `name:<username>` format expected by horizon-client.exe offline_name.rs
+            let _ = std::fs::write(
+                inst_dir.join("horizon-player.txt"),
+                format!("name:{username}\n"),
             );
-            let _ = std::fs::write(inst_dir.join("horizon-player.txt"), player_txt);
+            if let Some(res_path) = horizon_res_path {
+                patch_horizon_player_textures(res_path, Some(png_bytes));
+            }
         }
     } else {
         if pack_path.exists() {
             let _ = std::fs::remove_file(&pack_path);
         }
-        update_options_resource_packs(&options_path, false)?;
+        update_options_resource_packs(&options_path, false, mc_version)?;
 
         if is_horizon {
             let _ = std::fs::remove_file(inst_dir.join("skin.png"));
             let _ = std::fs::write(
                 inst_dir.join("horizon-player.txt"),
-                format!("name:{username}\nuuid:{uuid}\n"),
+                format!("name:{username}\n"),
             );
+            if let Some(res_path) = horizon_res_path {
+                patch_horizon_player_textures(res_path, None);
+            }
         }
     }
 
     Ok(())
 }
 
-fn write_skin_resource_pack(pack_path: &Path, png_bytes: &[u8]) -> Result<(), String> {
+/// Patches (or restores from `.skyline-orig`) Horizon's prepared player skin PNG files
+/// under `<res_path>/assets/minecraft/textures/entity/player/{wide,slim}/*.png`.
+fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
+    let player_root = res_path
+        .join("assets")
+        .join("minecraft")
+        .join("textures")
+        .join("entity")
+        .join("player");
+    if !player_root.exists() {
+        return;
+    }
+    let backup_root = player_root.join(".skyline-orig");
+
+    for folder in ["wide", "slim"] {
+        let dir = player_root.join(folder);
+        let bdir = backup_root.join(folder);
+        for name in DEFAULT_SKIN_NAMES {
+            let target = dir.join(format!("{name}.png"));
+            let backup = bdir.join(format!("{name}.png"));
+            if let Some(png_bytes) = skin_png {
+                if !backup.exists() && target.is_file() {
+                    let _ = std::fs::create_dir_all(&bdir);
+                    let _ = std::fs::copy(&target, &backup);
+                }
+                if target.parent().is_some_and(|p| p.exists()) {
+                    let _ = std::fs::write(&target, png_bytes);
+                }
+            } else if backup.is_file() {
+                let _ = std::fs::copy(&backup, &target);
+            }
+        }
+    }
+}
+
+fn write_skin_resource_pack(
+    pack_path: &Path,
+    png_bytes: &[u8],
+    mc_version: &str,
+) -> Result<(), String> {
     let file = std::fs::File::create(pack_path)
         .map_err(|e| format!("Не удалось создать {}: {e}", pack_path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
-    let mcmeta = r#"{
-  "pack": {
-    "pack_format": 34,
-    "supported_formats": { "min_inclusive": 1, "max_inclusive": 99 },
+    let pack_fmt = pack_format_for_mc_version(mc_version);
+    let mcmeta = format!(
+        r#"{{
+  "pack": {{
+    "pack_format": {pack_fmt},
+    "supported_formats": [1, 999],
+    "min_format": 1,
+    "max_format": 999,
     "description": "Skyline Launcher Custom Player Skin"
-  }
-}"#;
+  }}
+}}"#
+    );
     zip.start_file("pack.mcmeta", opts)
         .map_err(|e| e.to_string())?;
     zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
@@ -426,10 +540,11 @@ fn write_skin_resource_pack(pack_path: &Path, png_bytes: &[u8]) -> Result<(), St
         }
     }
 
-    // Legacy Minecraft (<= 1.19.2)
+    // Legacy Minecraft (1.6 – 1.19.2)
     for legacy in [
         "assets/minecraft/textures/entity/steve.png",
         "assets/minecraft/textures/entity/alex.png",
+        "mob/char.png",
     ] {
         zip.start_file(legacy, opts).map_err(|e| e.to_string())?;
         zip.write_all(png_bytes).map_err(|e| e.to_string())?;
@@ -439,12 +554,21 @@ fn write_skin_resource_pack(pack_path: &Path, png_bytes: &[u8]) -> Result<(), St
     Ok(())
 }
 
-/// Ensures `file/skyline-skin.zip` is added to or removed from Minecraft/Horizon `options.txt`
-/// without altering any other user settings or resource packs.
-pub fn update_options_resource_packs(options_path: &Path, enable: bool) -> Result<(), String> {
+/// Ensures `skyline-skin.zip` (or `file/skyline-skin.zip`) is enabled or removed in `options.txt`
+/// without altering any other settings, and scrubs any stale entry from `incompatibleResourcePacks`.
+pub fn update_options_resource_packs(
+    options_path: &Path,
+    enable: bool,
+    mc_version: &str,
+) -> Result<(), String> {
     let existing = std::fs::read_to_string(options_path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
     let mut found_rp = false;
+    let pack_entry = if is_legacy_resource_pack_options(mc_version) {
+        SKYLINE_SKIN_PACK_NAME
+    } else {
+        SKYLINE_SKIN_PACK_ENTRY
+    };
 
     for line in &mut lines {
         if let Some(rest) = line.strip_prefix("resourcePacks:") {
@@ -454,18 +578,26 @@ pub fn update_options_resource_packs(options_path: &Path, enable: bool) -> Resul
             if !packs.iter().any(|p| p == "vanilla") {
                 packs.insert(0, "vanilla".to_string());
             }
-            packs.retain(|p| p != SKYLINE_SKIN_PACK_ENTRY);
+            packs.retain(|p| p != SKYLINE_SKIN_PACK_ENTRY && p != SKYLINE_SKIN_PACK_NAME);
             if enable {
-                packs.push(SKYLINE_SKIN_PACK_ENTRY.to_string());
+                packs.push(pack_entry.to_string());
             }
             let serialized = serde_json::to_string(&packs).unwrap_or_else(|_| "[\"vanilla\"]".to_string());
             *line = format!("resourcePacks:{serialized}");
+        } else if let Some(rest) = line.strip_prefix("incompatibleResourcePacks:") {
+            let mut bad: Vec<String> = serde_json::from_str(rest.trim()).unwrap_or_default();
+            let before = bad.len();
+            bad.retain(|p| p != SKYLINE_SKIN_PACK_ENTRY && p != SKYLINE_SKIN_PACK_NAME);
+            if bad.len() != before {
+                let serialized = serde_json::to_string(&bad).unwrap_or_else(|_| "[]".to_string());
+                *line = format!("incompatibleResourcePacks:{serialized}");
+            }
         }
     }
 
     if !found_rp && enable {
-        let packs = serde_json::to_string(&vec!["vanilla", SKYLINE_SKIN_PACK_ENTRY])
-            .unwrap_or_else(|_| "[\"vanilla\",\"file/skyline-skin.zip\"]".to_string());
+        let packs = serde_json::to_string(&vec!["vanilla", pack_entry])
+            .unwrap_or_else(|_| format!("[\"vanilla\",\"{pack_entry}\"]"));
         lines.push(format!("resourcePacks:{packs}"));
     }
 
@@ -498,23 +630,48 @@ mod tests {
     }
 
     #[test]
+    fn pack_format_matches_mc_versions() {
+        assert_eq!(pack_format_for_mc_version("1.8.9"), 1);
+        assert_eq!(pack_format_for_mc_version("1.12.2"), 3);
+        assert_eq!(pack_format_for_mc_version("1.16.5"), 6);
+        assert_eq!(pack_format_for_mc_version("1.20.1"), 15);
+        assert_eq!(pack_format_for_mc_version("1.21.4"), 46);
+        assert_eq!(pack_format_for_mc_version("1.21.11"), 75);
+        assert_eq!(pack_format_for_mc_version("26.3"), 75);
+        assert!(is_legacy_resource_pack_options("1.12.2"));
+        assert!(!is_legacy_resource_pack_options("1.21.4"));
+    }
+
+    #[test]
     fn applies_and_removes_skin_resource_pack_cleanly() {
         let tmp = std::env::temp_dir().join(format!("skyline_skin_test_{}", uuid::Uuid::new_v4()));
+        let res = std::env::temp_dir().join(format!("skyline_res_test_{}", uuid::Uuid::new_v4()));
+        let wide_dir = res.join("assets").join("minecraft").join("textures").join("entity").join("player").join("wide");
         std::fs::create_dir_all(&tmp).unwrap();
-        let png = minimal_64x64_png();
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        std::fs::write(wide_dir.join("steve.png"), b"orig-steve").unwrap();
+        std::fs::write(
+            tmp.join("options.txt"),
+            "incompatibleResourcePacks:[\"file/skyline-skin.zip\",\"other.zip\"]\n",
+        )
+        .unwrap();
 
-        apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", true).unwrap();
+        let png = minimal_64x64_png();
+        apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
         assert!(tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME).is_file());
-        assert!(tmp.join("skin.png").is_file());
-        assert!(tmp.join("skins").join("AlexTest.png").is_file());
+        assert_eq!(std::fs::read_to_string(tmp.join("horizon-player.txt")).unwrap(), "name:AlexTest\n");
+        assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), png);
         let opts = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
         assert!(opts.contains(SKYLINE_SKIN_PACK_ENTRY));
+        assert!(!opts.contains("\"file/skyline-skin.zip\"]\nincompatible"));
 
-        apply_skin_pack_to_instance(&tmp, None, "classic", "AlexTest", "0000", true).unwrap();
+        apply_skin_pack_to_instance(&tmp, None, "classic", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
         assert!(!tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME).exists());
+        assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), b"orig-steve");
         let opts_after = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
         assert!(!opts_after.contains(SKYLINE_SKIN_PACK_ENTRY));
 
         let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&res);
     }
 }
