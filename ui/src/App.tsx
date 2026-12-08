@@ -25,6 +25,7 @@ import type {
   ThemeSettings,
 } from "./types";
 import { BackdropCanvas } from "./components/BackdropCanvas";
+import { AtmosphericEffects } from "./components/AtmosphericEffects";
 import { CustomCursor } from "./components/CustomCursor";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
@@ -689,6 +690,13 @@ export function App() {
         theme={activeTheme}
         customBgDataUrl={customBgDataUrl}
         spotlightRef={spotlightRef}
+      />
+
+      <AtmosphericEffects
+        snowEnabled={activeTheme.snow_enabled ?? true}
+        smokeEnabled={activeTheme.smoke_enabled ?? true}
+        accentHex={activeTheme.accent_hex || "#7C9CFF"}
+        reducedMotion={config.reduced_motion}
       />
 
       <CustomCursor

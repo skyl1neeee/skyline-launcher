@@ -114,11 +114,20 @@ export function SwipeCardDeck({
         {cards.map((card, idx) => {
           const isCurrent = idx === activeIndex;
           return (
-            <button
+            <motion.button
               key={card.id}
               type="button"
               role="tab"
               aria-selected={isCurrent}
+              initial={{ opacity: 0, y: -10, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={{
+                duration: 0.3,
+                delay: 0.04 + idx * 0.04,
+                ease: [0.22, 1, 0.36, 1],
+              }}
+              whileHover={{ y: -1.5 }}
+              whileTap={{ scale: 0.97 }}
               onClick={() => goTo(idx)}
               style={{
                 display: "inline-flex",
@@ -145,7 +154,7 @@ export function SwipeCardDeck({
                 {card.brandIcon}
               </span>
               <span>{card.brandLabel}</span>
-            </button>
+            </motion.button>
           );
         })}
       </div>
@@ -224,9 +233,16 @@ export function SwipeCardDeck({
                     goPrev();
                   }
                 }}
-                initial={false}
+                initial={{
+                  x: offset * 430,
+                  y: 34,
+                  scale: isCenter ? 0.86 : 0.72,
+                  opacity: 0,
+                  rotateY: offset * -18,
+                }}
                 animate={{
                   x: offset * 336,
+                  y: 0,
                   scale: isCenter ? 1 : 0.85,
                   opacity: isCenter ? 1 : 0.36,
                   rotateY: offset * -10,
@@ -235,8 +251,8 @@ export function SwipeCardDeck({
                 transition={{
                   type: "spring",
                   stiffness: 320,
-                  damping: 30,
-                  mass: 0.9,
+                  damping: 28,
+                  mass: 0.88,
                 }}
                 style={{
                   position: isCenter ? "relative" : "absolute",

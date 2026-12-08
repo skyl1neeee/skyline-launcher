@@ -137,6 +137,8 @@ pub struct ThemeSettings {
     pub metallic_sheen: bool,
     pub spotlight_enabled: bool,
     pub tilt_enabled: bool,
+    pub snow_enabled: bool,
+    pub smoke_enabled: bool,
 }
 
 impl Default for ThemeSettings {
@@ -154,6 +156,8 @@ impl Default for ThemeSettings {
             metallic_sheen: false,
             spotlight_enabled: true,
             tilt_enabled: false,
+            snow_enabled: true,
+            smoke_enabled: true,
         }
     }
 }

@@ -876,39 +876,59 @@ export function AccountsPage({
         </SpotlightCard>
       )}
 
-      {/* Sign-in cards: a single "Add account" button once an account exists */}
-      {accounts.length > 0 && !showAddAccount ? (
-        <div>
-          <MagneticButton
-            className="studio-btn studio-btn-jade"
-            style={{ padding: "11px 18px", fontSize: 13.5 }}
-            onClick={() => setShowAddAccount(true)}
+      {/* Sign-in cards: smooth animated expand/collapse from "Add account" button */}
+      <AnimatePresence mode="wait" initial={false}>
+        {accounts.length > 0 && !showAddAccount ? (
+          <motion.div
+            key="add-account-collapsed"
+            initial={{ opacity: 0, y: 8, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.95 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
           >
-            <UserPlus size={16} />
-            Добавить аккаунт
-          </MagneticButton>
-        </div>
-      ) : (
-        <>
-          {accounts.length > 0 && (
-            <div>
-              <button
-                type="button"
-                className="studio-btn"
-                style={{ padding: "7px 12px", fontSize: 12 }}
-                onClick={() => setShowAddAccount(false)}
-              >
-                Скрыть
-              </button>
-            </div>
-          )}
-          <SwipeCardDeck
-            cards={deckCards}
-            activeIndex={deckIndex}
-            onChangeIndex={setDeckIndex}
-          />
-        </>
-      )}
+            <MagneticButton
+              className="studio-btn studio-btn-jade"
+              style={{ padding: "11px 18px", fontSize: 13.5 }}
+              onClick={() => setShowAddAccount(true)}
+            >
+              <UserPlus size={16} />
+              Добавить аккаунт
+            </MagneticButton>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="add-account-deck"
+            initial={{ opacity: 0, y: 26, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -14, scale: 0.96 }}
+            transition={{
+              type: "spring",
+              stiffness: 300,
+              damping: 26,
+              mass: 0.9,
+            }}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            {accounts.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  className="studio-btn"
+                  style={{ padding: "7px 12px", fontSize: 12 }}
+                  onClick={() => setShowAddAccount(false)}
+                >
+                  Скрыть
+                </button>
+              </div>
+            )}
+            <SwipeCardDeck
+              cards={deckCards}
+              activeIndex={deckIndex}
+              onChangeIndex={setDeckIndex}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Saved Accounts List */}
       <div>

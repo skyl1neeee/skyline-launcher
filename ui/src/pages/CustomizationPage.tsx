@@ -30,6 +30,8 @@ export const DEFAULT_THEME: ThemeSettings = {
   metallic_sheen: false,
   spotlight_enabled: true,
   tilt_enabled: false,
+  snow_enabled: true,
+  smoke_enabled: true,
 };
 
 interface CustomizationPageProps {
@@ -313,6 +315,16 @@ export function CustomizationPage({
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 4 }}>
+              <MiniToggle
+                label="Снег в лаунчере"
+                checked={theme.snow_enabled ?? true}
+                onChange={(v) => update({ snow_enabled: v })}
+              />
+              <MiniToggle
+                label="Дым от курсора"
+                checked={theme.smoke_enabled ?? true}
+                onChange={(v) => update({ smoke_enabled: v })}
+              />
               <MiniToggle
                 label="Металл-фаска"
                 checked={theme.metallic_sheen}

@@ -26,6 +26,8 @@ export interface ThemeSettings {
   metallic_sheen: boolean;
   spotlight_enabled: boolean;
   tilt_enabled: boolean;
+  snow_enabled: boolean;
+  smoke_enabled: boolean;
 }
 
 export interface Account {
