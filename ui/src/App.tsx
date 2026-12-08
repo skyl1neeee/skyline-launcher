@@ -702,7 +702,6 @@ export function App() {
           activeInstance={activeInstance}
           isLaunching={isLaunching}
           launchStage={launchStage}
-          onOpenCustomize={setActiveTab}
         />
 
         <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
@@ -775,26 +774,11 @@ export function App() {
                       onOpenCreateProfile={() => setCreateModalOpen(true)}
                       onEditProfile={setEditingInstance}
                       onImportPack={handleImportPack}
-                      onExportPack={handleExportPack}
                       discoveredMc={discoveredMc}
                       scanningPc={scanningPc}
                       onScanPc={handleScanPc}
                       onImportDiscoveredVersion={handleImportDiscoveredVersion}
                       onImportDiscoveredBuild={handleImportDiscoveredBuild}
-                      onPickAvatar={async (id) => {
-                        try {
-                          const res = await api.pickAccountAvatar(id);
-                          if (res) {
-                            setConfig(res.config);
-                            setAvatarDataUrls(res.avatar_data_urls);
-                            if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
-                            showToast("Аватарка обновлена!");
-                          }
-                        } catch (e) {
-                          showToast(String(e), true);
-                        }
-                      }}
-                      onOpenSkinStudio={() => setActiveTab("skins")}
                       onNavigate={setActiveTab}
                     />
                   )}
@@ -923,7 +907,6 @@ export function App() {
                       selectedAccountId={activeAccount?.id || null}
                       avatarDataUrls={avatarDataUrls}
                       skinDataUrls={skinDataUrls}
-                      onOpenSkins={() => setActiveTab("skins")}
                       onAccountsMutated={(dto) => {
                         setConfig(dto.config);
                         setAvatarDataUrls(dto.avatar_data_urls);

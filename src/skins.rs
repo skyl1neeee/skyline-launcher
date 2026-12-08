@@ -872,6 +872,51 @@ pub fn update_options_resource_packs(
     Ok(())
 }
 
+/// Computes Java's `UUID.hashCode()` from a 32-char hex UUID string (verified in unit tests).
+#[cfg(test)]
+pub fn uuid_java_hashcode(uuid_hex: &str) -> Option<i32> {
+    let clean: String = uuid_hex.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let msb = u64::from_str_radix(&clean[0..16], 16).ok()?;
+    let lsb = u64::from_str_radix(&clean[16..32], 16).ok()?;
+    let hilo = msb ^ lsb;
+    Some(((hilo >> 32) as i32) ^ (hilo as i32))
+}
+
+/// Returns a 32-char hex UUID whose Java `hashCode()` forces Minecraft (both legacy `1.8–1.19.2`
+/// parity `& 1` and modern `1.19.3+` `rem_euclid(18)`) to select `slim` (Alex, 3px arms) or
+/// `classic` (Steve, 4px arms) for offline / fallback sessions.
+pub fn effective_uuid_for_skin_model(base_uuid_hex: &str, variant: &str) -> String {
+    let want_slim = normalize_skin_variant(variant) == "slim";
+    let clean: String = base_uuid_hex.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return base_uuid_hex.to_string();
+    }
+    let Ok(msb) = u64::from_str_radix(&clean[0..16], 16) else {
+        return base_uuid_hex.to_string();
+    };
+    let Ok(lsb) = u64::from_str_radix(&clean[16..32], 16) else {
+        return base_uuid_hex.to_string();
+    };
+
+    for step in 0u64..36 {
+        let cand_lsb = lsb.wrapping_add(step);
+        let hilo = msb ^ cand_lsb;
+        let h = ((hilo >> 32) as i32) ^ (hilo as i32);
+        let matches = if want_slim {
+            (h & 1) == 1 && h.rem_euclid(18) < 9
+        } else {
+            (h & 1) == 0 && h.rem_euclid(18) >= 9
+        };
+        if matches {
+            return format!("{msb:016x}{cand_lsb:016x}");
+        }
+    }
+    clean.to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +936,20 @@ mod tests {
     fn validates_minecraft_skin_dimensions() {
         assert_eq!(validate_skin_png(&minimal_64x64_png()).unwrap(), (64, 64));
         assert!(validate_skin_png(b"not a png").is_err());
+    }
+
+    #[test]
+    fn effective_uuid_forces_slim_or_classic_in_both_mc_eras() {
+        let base = "b50ad385829d3141a2167e7d7539ba7f";
+        let slim_uuid = effective_uuid_for_skin_model(base, "slim");
+        let h_slim = uuid_java_hashcode(&slim_uuid).unwrap();
+        assert_eq!(h_slim & 1, 1);
+        assert!(h_slim.rem_euclid(18) < 9);
+
+        let classic_uuid = effective_uuid_for_skin_model(base, "classic");
+        let h_classic = uuid_java_hashcode(&classic_uuid).unwrap();
+        assert_eq!(h_classic & 1, 0);
+        assert!(h_classic.rem_euclid(18) >= 9);
     }
 
     #[test]

@@ -61,9 +61,6 @@ export function ProfilesPage({
     filterEngine === "all" ? true : (i.engine ?? "Java") === filterEngine
   );
 
-  const activeInst =
-    instances.find((i) => i.id === selectedInstanceId) ?? instances[0] ?? null;
-
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div
@@ -155,24 +152,6 @@ export function ProfilesPage({
             <Upload size={15} color="var(--accent)" />
             {busyId === "import" ? "Импорт..." : "Импорт сборки (.zip / .mrpack)"}
           </MagneticButton>
-
-          {activeInst && (
-            <MagneticButton
-              className="studio-btn studio-btn-cobalt"
-              disabled={busyId !== null}
-              onClick={async () => {
-                setBusyId("export-active");
-                try {
-                  await onExportPack(activeInst.id, includeWorlds);
-                } finally {
-                  setBusyId(null);
-                }
-              }}
-            >
-              <Archive size={15} />
-              {busyId === "export-active" ? "Экспорт..." : `Экспорт: ${activeInst.name}`}
-            </MagneticButton>
-          )}
         </div>
       </SpotlightCard>
 

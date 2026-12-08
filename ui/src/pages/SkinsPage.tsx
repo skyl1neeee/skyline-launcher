@@ -148,8 +148,13 @@ export function SkinsPage({
     try {
       const dto = await api.setSkinVariant(activeAccount.id, next);
       onAccountsMutated(dto);
-    } catch {
-      // keep local toggle responsive
+      onToast(
+        next === "slim"
+          ? "Включена модель рук Slim (3px)"
+          : "Включена модель рук Classic (4px)"
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), true);
     }
   };
 
@@ -215,21 +220,16 @@ export function SkinsPage({
     }
     setApplyingId(item.id);
     try {
-      const targetVariant =
-        item.variant === "slim" || item.variant === "classic"
-          ? item.variant
-          : skinVariant;
       const dto = await api.setSkinFromDataUrl(
         activeAccount.id,
         item.skin_data_url,
-        targetVariant
+        skinVariant
       );
-      setSkinVariant(targetVariant);
       onAccountsMutated(dto);
       onToast(
         activeAccount.kind === "Microsoft"
-          ? `Скин «${item.name}» загружен в Mojang и готов к запуску!`
-          : `Скин «${item.name}» установлен! Откроется и в Java, и в Horizon Rust.`
+          ? `Скин «${item.name}» (${skinVariant}) загружен в Mojang!`
+          : `Скин «${item.name}» (${skinVariant}) установлен!`
       );
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e), true);
@@ -578,7 +578,7 @@ export function SkinsPage({
                   <SkinViewerCanvas
                     skinSrc={item.skin_data_url}
                     username={item.name}
-                    variant={item.variant === "slim" ? "slim" : "classic"}
+                    variant={skinVariant}
                     width={126}
                     height={156}
                     compact={true}

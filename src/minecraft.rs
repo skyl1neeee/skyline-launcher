@@ -651,6 +651,7 @@ pub async fn build_java_launch_plan(
 
     // 9. Auth setup (Offline vs Ely.by + authlib-injector)
     let mut jvm_extra_auth: Vec<String> = Vec::new();
+    let mut ely_injector_active = false;
     let user_type = match account.kind {
         AccountKind::Offline | AccountKind::SkylineCloud => "legacy",
         AccountKind::Microsoft => "msa",
@@ -669,6 +670,7 @@ pub async fn build_java_launch_plan(
                     jvm_extra_auth.push(format!(
                         "-Dauthlibinjector.yggdrasil.prefetched={prefetched_b64}"
                     ));
+                    ely_injector_active = true;
                 }
                 Err(err) => {
                     send_progress(
@@ -681,6 +683,18 @@ pub async fn build_java_launch_plan(
             }
             "mojang"
         }
+    };
+
+    let launch_uuid = if matches!(account.kind, AccountKind::Offline | AccountKind::SkylineCloud)
+        || (account.kind == AccountKind::ElyBy && !ely_injector_active)
+    {
+        if let Some(ref v) = account.skin_variant {
+            crate::skins::effective_uuid_for_skin_model(&account.uuid, v)
+        } else {
+            account.uuid.clone()
+        }
+    } else {
+        account.uuid.clone()
     };
 
     // 10. Build classpath and JVM/Game arguments
@@ -710,7 +724,7 @@ pub async fn build_java_launch_plan(
     vars.insert("game_directory", inst_dir.to_string_lossy().to_string());
     vars.insert("assets_root", assets_dir.to_string_lossy().to_string());
     vars.insert("assets_index_name", assets_index_id.clone());
-    vars.insert("auth_uuid", account.uuid.clone());
+    vars.insert("auth_uuid", launch_uuid);
     vars.insert(
         "auth_access_token",
         account.access_token.clone().unwrap_or_else(|| "0".to_string()),
@@ -752,6 +766,12 @@ pub async fn build_java_launch_plan(
         jvm_args.push(format!("-Xmx{}M", instance.memory_mb));
         let xms = (instance.memory_mb / 4).max(512).min(2048);
         jvm_args.push(format!("-Xms{}M", xms));
+    }
+    if !custom_jvm_tokens
+        .iter()
+        .any(|a| a.contains("preferIPv4Stack"))
+    {
+        jvm_args.push("-Djava.net.preferIPv4Stack=true".to_string());
     }
     jvm_args.extend(custom_jvm_tokens);
 

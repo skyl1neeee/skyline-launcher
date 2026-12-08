@@ -1,21 +1,19 @@
 import { useState } from "react";
-import { Minus, Square, Copy, X, Palette } from "lucide-react";
+import { Minus, Square, Copy, X } from "lucide-react";
 import { api } from "../api";
 import skylineIcon from "../assets/skyline-icon.png";
-import type { Instance, NavTab } from "../types";
+import type { Instance } from "../types";
 
 interface TitleBarProps {
   activeInstance: Instance | null;
   isLaunching: boolean;
   launchStage: string;
-  onOpenCustomize: (tab: NavTab) => void;
 }
 
 export function TitleBar({
   activeInstance,
   isLaunching,
   launchStage,
-  onOpenCustomize,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
 
@@ -123,19 +121,11 @@ export function TitleBar({
         </span>
       </div>
 
-      {/* Right: Quick Customize + Window Chrome */}
+      {/* Right: Window Chrome */}
       <div
         style={{ display: "flex", alignItems: "center", gap: 4 }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <button
-          onClick={() => onOpenCustomize("customize")}
-          title="Кастомизация темы"
-          className="win-btn"
-          style={{ ...winBtnStyle, color: "var(--accent)", marginRight: 4 }}
-        >
-          <Palette size={14} />
-        </button>
         <button
           onClick={() => api.windowMinimize()}
           title="Свернуть"

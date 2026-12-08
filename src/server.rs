@@ -471,7 +471,9 @@ impl ServerManager {
                 let diff_str = req.difficulty.as_deref().unwrap_or("normal");
                 let pvp_str = if req.pvp.unwrap_or(true) { "true" } else { "false" };
                 let max_p_str = req.max_players.unwrap_or(20).clamp(1, 100).to_string();
-                let vd_str = req.view_distance.unwrap_or(10).clamp(4, 32).to_string();
+                let vd = req.view_distance.unwrap_or(10).clamp(4, 32);
+                let vd_str = vd.to_string();
+                let sim_dist_str = vd.min(8).to_string();
                 upsert_server_properties(
                     &srv_dir.join("server.properties"),
                     &[
@@ -488,6 +490,10 @@ impl ServerManager {
                         ("pvp", pvp_str),
                         ("max-players", &max_p_str),
                         ("view-distance", &vd_str),
+                        ("simulation-distance", &sim_dist_str),
+                        ("network-compression-threshold", "512"),
+                        ("sync-chunk-writes", "false"),
+                        ("use-native-transport", "true"),
                     ],
                 )?;
 
@@ -496,6 +502,11 @@ impl ServerManager {
                 cmd.current_dir(&srv_dir)
                     .arg(format!("-Xmx{mem}M"))
                     .arg("-Xms512M")
+                    .arg("-XX:+UseG1GC")
+                    .arg("-XX:MaxGCPauseMillis=25")
+                    .arg("-XX:+UnlockExperimentalVMOptions")
+                    .arg("-XX:G1NewSizePercent=30")
+                    .arg("-Djava.net.preferIPv4Stack=true")
                     .arg("-jar")
                     .arg(&launch_jar)
                     .arg("nogui");

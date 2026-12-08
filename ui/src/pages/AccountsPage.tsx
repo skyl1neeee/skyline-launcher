@@ -14,7 +14,6 @@ import {
   LogIn,
   RotateCcw,
   Shield,
-  Shirt,
   Trash2,
   UserPlus,
 } from "lucide-react";
@@ -48,7 +47,6 @@ interface AccountsPageProps {
   onPickAvatar: (id: string) => Promise<void>;
   onClearAvatar: (id: string) => Promise<void>;
   onAccountsMutated: (dto: AccountsMutationDto) => void;
-  onOpenSkins?: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
@@ -66,7 +64,6 @@ export function AccountsPage({
   onPickAvatar,
   onClearAvatar,
   onAccountsMutated,
-  onOpenSkins,
   onToast,
 }: AccountsPageProps) {
   const [deckIndex, setDeckIndex] = useState(0);
@@ -746,7 +743,7 @@ export function AccountsPage({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div>
-        <div className="page-kicker">АККАУНТЫ И СКИНЫ</div>
+        <div className="page-kicker">ПРОФИЛИ И АВТОРИЗАЦИЯ</div>
         <h1 className="page-title">Аккаунты</h1>
       </div>
 
@@ -806,27 +803,6 @@ export function AccountsPage({
                   >
                     {activeAccount.username}
                   </span>
-                  <span
-                    className="font-mono"
-                    style={{
-                      fontSize: 10.5,
-                      padding: "3px 9px",
-                      borderRadius: 999,
-                      background: activeSkinSrc
-                        ? "rgba(255, 77, 121, 0.16)"
-                        : "rgba(255, 255, 255, 0.08)",
-                      border: activeSkinSrc
-                        ? "1px solid rgba(255, 77, 121, 0.42)"
-                        : "1px solid rgba(255, 255, 255, 0.14)",
-                      color: activeSkinSrc ? "#FDA4AF" : "var(--text-secondary)",
-                    }}
-                  >
-                    {activeSkinSrc
-                      ? `Скин: ${
-                          activeAccount.skin_variant === "slim" ? "Slim" : "Classic"
-                        }`
-                      : "Стандартный скин"}
-                  </span>
                 </div>
 
                 <div
@@ -873,16 +849,6 @@ export function AccountsPage({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              {onOpenSkins && (
-                <MagneticButton
-                  className="studio-btn"
-                  style={{ padding: "9px 14px", fontSize: 12.5 }}
-                  onClick={onOpenSkins}
-                >
-                  <Shirt size={15} />
-                  База скинов
-                </MagneticButton>
-              )}
               <MagneticButton
                 className="studio-btn studio-btn-jade"
                 style={{ padding: "9px 14px", fontSize: 12.5 }}
@@ -1014,31 +980,14 @@ export function AccountsPage({
                         style={{
                           fontSize: 10.5,
                           color: meta.color,
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
                         }}
                       >
-                        <span>{meta.label}</span>
-                        {sk && (
-                          <span style={{ color: "#FDA4AF" }}>• Скин</span>
-                        )}
+                        {meta.label}
                       </div>
                     </div>
                   </div>
 
                   <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                    <button
-                      type="button"
-                      aria-label={`Загрузить аватарку для ${acc.username}`}
-                      className="studio-btn"
-                      style={{ padding: "6px 8px" }}
-                      disabled={avatarBusyId === acc.id}
-                      onClick={() => handlePickAvatar(acc.id)}
-                      title="Загрузить свою аватарку"
-                    >
-                      <Camera size={13} />
-                    </button>
                     {active ? (
                       <span
                         className="font-mono"

@@ -28,6 +28,9 @@ pub struct CoopTicket {
     pub engine: Option<String>,
     #[serde(default)]
     pub loader: Option<String>,
+    /// Direct reachable TCP endpoints (`upnp_ip:port`, `lan_ip:port`) tried before QUIC P2P.
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -147,6 +150,7 @@ impl CoopManager {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn start_host(
         &self,
         local_port: u16,
@@ -214,6 +218,32 @@ impl CoopManager {
         let addrs: Vec<String> = ep_addr.ip_addrs().map(|a| a.to_string()).collect();
         let relay_url = ep_addr.relay_urls().next().map(|u| u.to_string());
 
+        let udp_ports: Vec<u16> = endpoint
+            .bound_sockets()
+            .into_iter()
+            .filter_map(|s| match s {
+                SocketAddr::V4(v4) => Some(v4.port()),
+                SocketAddr::V6(_) => None,
+            })
+            .collect();
+
+        let (upnp_addr, upnp_note) = if try_upnp {
+            try_open_upnp_ports(local_port, &udp_ports).await
+        } else {
+            (None, Some("UPnP отключён — используется P2P-туннель Skyline".to_string()))
+        };
+
+        let mut direct_addrs: Vec<String> = Vec::new();
+        if let Some(ref ext) = upnp_addr {
+            direct_addrs.push(ext.clone());
+        }
+        if let Some(lan_ip) = detect_local_ipv4() {
+            let lan_ep = format!("{lan_ip}:{local_port}");
+            if !direct_addrs.contains(&lan_ep) {
+                direct_addrs.push(lan_ep);
+            }
+        }
+
         let ticket = CoopTicket {
             v: 1,
             host_nick: host_nick.clone(),
@@ -229,14 +259,9 @@ impl CoopManager {
             mc_version: mc_version.clone(),
             engine: engine.clone(),
             loader: loader.clone(),
+            direct_addrs,
         };
         let encoded_ticket = encode_coop_ticket(&ticket)?;
-
-        let (upnp_addr, upnp_note) = if try_upnp {
-            try_open_upnp_port(local_port).await
-        } else {
-            (None, Some("UPnP отключён — используется P2P-туннель Skyline".to_string()))
-        };
 
         let status = CoopHostStatus {
             active: true,
@@ -345,6 +370,69 @@ impl CoopManager {
             .map_err(|e| e.to_string())?
             .port();
         let local_connect_addr = format!("127.0.0.1:{actual_port}");
+
+        // Fast-path: try direct TCP (LAN / UPnP public IP) before starting QUIC/relay overhead.
+        if let Some(direct_target) = try_direct_tcp(&ticket.direct_addrs).await {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            if let Ok(mut g) = self.join_stop.lock() {
+                *g = Some(stop_tx);
+            }
+            let status = CoopJoinStatus {
+                active: true,
+                host_nick: ticket.host_nick.clone(),
+                room_name: ticket.room_name.clone(),
+                local_connect_addr: Some(local_connect_addr.clone()),
+                active_streams: 0,
+                status_text: format!(
+                    "Прямое соединение без реле (минимальный пинг)! Адрес: 127.0.0.1:{actual_port}"
+                ),
+                mc_version: ticket.mc_version.clone(),
+                engine: ticket.engine.clone(),
+                loader: ticket.loader.clone(),
+            };
+            if let Ok(mut st) = self.join_status.lock() {
+                *st = status.clone();
+            }
+            self.join_running.store(true, Ordering::SeqCst);
+
+            let join_status_arc = self.join_status.clone();
+            let running_flag = self.join_running.clone();
+            let active_streams = Arc::new(AtomicUsize::new(0));
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accept_res = listener.accept() => {
+                            let Ok((tcp_in, _)) = accept_res else { break; };
+                            let st_arc = join_status_arc.clone();
+                            let streams_cnt = active_streams.clone();
+                            tokio::spawn(async move {
+                                let Ok(tcp_out) = TcpStream::connect(direct_target).await else { return; };
+                                let _ = tcp_in.set_nodelay(true);
+                                let _ = tcp_out.set_nodelay(true);
+                                let cur = streams_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                                if let Ok(mut g) = st_arc.lock() {
+                                    g.active_streams = cur;
+                                }
+                                let _ = bridge_tcp_pair(tcp_in, tcp_out).await;
+                                let left = streams_cnt.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                                if let Ok(mut g) = st_arc.lock() {
+                                    g.active_streams = left;
+                                }
+                            });
+                        }
+                    }
+                }
+                running_flag.store(false, Ordering::SeqCst);
+            });
+
+            return Ok(status);
+        }
 
         let transport_cfg = build_low_latency_transport_config();
 
@@ -473,8 +561,11 @@ async fn connect_local_game_port(port: u16) -> Result<TcpStream, std::io::Error>
 
 fn build_low_latency_transport_config() -> iroh::endpoint::QuicTransportConfig {
     let mut builder = iroh::endpoint::QuicTransportConfig::builder()
-        .keep_alive_interval(std::time::Duration::from_secs(3))
-        .default_path_keep_alive_interval(std::time::Duration::from_secs(3))
+        .initial_rtt(std::time::Duration::from_millis(45))
+        .initial_mtu(1280)
+        .keep_alive_interval(std::time::Duration::from_secs(2))
+        .default_path_keep_alive_interval(std::time::Duration::from_secs(2))
+        .enable_segmentation_offload(true)
         .send_window(8 * 1024 * 1024);
     if let Ok(srw) = iroh::endpoint::VarInt::from_u64(4 * 1024 * 1024) {
         builder = builder.stream_receive_window(srw);
@@ -483,6 +574,44 @@ fn build_low_latency_transport_config() -> iroh::endpoint::QuicTransportConfig {
         builder = builder.receive_window(rw);
     }
     builder.build()
+}
+
+async fn try_direct_tcp(addrs: &[String]) -> Option<SocketAddr> {
+    if addrs.is_empty() {
+        return None;
+    }
+    let futs = addrs.iter().filter_map(|raw| {
+        let sock: SocketAddr = raw.parse().ok()?;
+        Some(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                TcpStream::connect(sock),
+            )
+            .await
+            .ok()?
+            .ok()
+            .map(|_| sock)
+        })
+    });
+    let results = futures::future::join_all(futs).await;
+    results.into_iter().flatten().next()
+}
+
+async fn bridge_tcp_pair(a: TcpStream, b: TcpStream) -> Result<(), std::io::Error> {
+    let (mut ar, mut aw) = a.into_split();
+    let (mut br, mut bw) = b.into_split();
+    let up = async {
+        let res = relay_low_latency(&mut ar, &mut bw).await;
+        let _ = bw.shutdown().await;
+        res
+    };
+    let down = async {
+        let res = relay_low_latency(&mut br, &mut aw).await;
+        let _ = aw.shutdown().await;
+        res
+    };
+    let (r1, r2) = tokio::join!(up, down);
+    r1.and(r2).map(|_| ())
 }
 
 /// Copies stream data with a 32 KiB buffer and immediate flush after each read
@@ -584,7 +713,10 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-async fn try_open_upnp_port(port: u16) -> (Option<String>, Option<String>) {
+async fn try_open_upnp_ports(
+    tcp_port: u16,
+    udp_ports: &[u16],
+) -> (Option<String>, Option<String>) {
     let Some(local_v4) = detect_local_ipv4() else {
         return (None, Some("Локальный IPv4 не определён — работает P2P Iroh".to_string()));
     };
@@ -592,11 +724,24 @@ async fn try_open_upnp_port(port: u16) -> (Option<String>, Option<String>) {
     opts.timeout = Some(std::time::Duration::from_secs(2));
     match search_gateway(opts).await {
         Ok(gw) => {
-            let local_sock = SocketAddr::new(IpAddr::V4(local_v4), port);
+            // Also forward Iroh UDP hole-punch ports so QUIC traffic goes direct P2P without relay
+            for &up in udp_ports.iter().take(4) {
+                let udp_sock = SocketAddr::new(IpAddr::V4(local_v4), up);
+                let _ = gw
+                    .add_port(
+                        PortMappingProtocol::UDP,
+                        up,
+                        udp_sock,
+                        3600,
+                        "Skyline Launcher P2P",
+                    )
+                    .await;
+            }
+            let local_sock = SocketAddr::new(IpAddr::V4(local_v4), tcp_port);
             match gw
                 .add_port(
                     PortMappingProtocol::TCP,
-                    port,
+                    tcp_port,
                     local_sock,
                     3600,
                     "Skyline Launcher Co-op",
@@ -605,8 +750,8 @@ async fn try_open_upnp_port(port: u16) -> (Option<String>, Option<String>) {
             {
                 Ok(()) => match gw.get_external_ip().await {
                     Ok(ext_ip) => (
-                        Some(format!("{ext_ip}:{port}")),
-                        Some("UPnP порт автоматически открыт на роутере".to_string()),
+                        Some(format!("{ext_ip}:{tcp_port}")),
+                        Some("UPnP порт и P2P UDP автоматически открыты на роутере".to_string()),
                     ),
                     Err(_) => (None, Some("UPnP проброс создан, но внешний IP скрыт провайдером".to_string())),
                 },
@@ -654,12 +799,14 @@ mod tests {
             mc_version: Some("1.21.4".to_string()),
             engine: Some("Java".to_string()),
             loader: Some("Fabric".to_string()),
+            direct_addrs: vec!["192.168.1.10:25565".to_string()],
         };
         let code = encode_coop_ticket(&t).unwrap();
         assert!(code.starts_with("SKY1-"));
         let decoded = decode_coop_ticket(&code).unwrap();
         assert_eq!(decoded.host_nick, "Steve");
         assert_eq!(decoded.mc_port, 25565);
+        assert_eq!(decoded.direct_addrs, vec!["192.168.1.10:25565".to_string()]);
     }
 
     #[tokio::test]

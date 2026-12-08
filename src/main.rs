@@ -744,21 +744,42 @@ async fn set_skin_from_data_url(
 }
 
 #[tauri::command]
-fn set_skin_variant(
+async fn set_skin_variant(
     state: State<'_, AppState>,
     account_id: String,
     variant: String,
 ) -> Result<AccountsMutationDto, String> {
+    let norm = normalize_skin_variant(&variant).to_string();
+    let (client, sdir, mut acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let found = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), skins_dir(&cfg.data_dir), found)
+    };
+
+    acc.skin_variant = Some(norm.clone());
+    if acc.kind == AccountKind::Microsoft {
+        if let Some(ref sp) = acc.skin_path {
+            if let Ok(png_bytes) = tokio::fs::read(sp).await {
+                upload_or_save_minecraft_skin(&client, &mut acc, png_bytes, &norm, &sdir).await?;
+            }
+        }
+    }
+
     let mut cfg = state
         .config
         .lock()
         .map_err(|_| "Ошибка блокировки".to_string())?;
-    let slot = cfg
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "Аккаунт не найден.".to_string())?;
-    slot.skin_variant = Some(normalize_skin_variant(&variant).to_string());
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        *slot = acc;
+    }
     save_config(&cfg)?;
     Ok(accounts_mutation_dto(&cfg))
 }

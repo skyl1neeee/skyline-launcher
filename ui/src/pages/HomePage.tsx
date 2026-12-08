@@ -10,14 +10,9 @@ import {
   Sparkles,
   ArrowRight,
   Check,
-  Archive,
   Upload,
-  Camera,
   RefreshCw,
   Download,
-  Shirt,
-  ChevronLeft,
-  ChevronRight,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -33,7 +28,6 @@ import type {
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
 import { PixelAvatar } from "../components/PixelAvatar";
-import { wrapDeckIndex } from "../utils/skinPresets";
 
 interface HomePageProps {
   activeInstance: Instance | null;
@@ -53,14 +47,11 @@ interface HomePageProps {
   onOpenCreateProfile: () => void;
   onEditProfile: (inst: Instance) => void;
   onImportPack?: () => Promise<void>;
-  onExportPack?: (id: string) => Promise<void>;
   discoveredMc?: DiscoveredMinecraftDto | null;
   scanningPc?: boolean;
   onScanPc?: () => Promise<void>;
   onImportDiscoveredVersion?: (ver: DiscoveredVersion) => Promise<void>;
   onImportDiscoveredBuild?: (build: DiscoveredBuild) => Promise<void>;
-  onPickAvatar?: (accountId: string) => Promise<void>;
-  onOpenSkinStudio?: () => void;
   onNavigate: (tab: NavTab) => void;
 }
 
@@ -82,14 +73,11 @@ export function HomePage({
   onOpenCreateProfile,
   onEditProfile,
   onImportPack,
-  onExportPack,
   discoveredMc = null,
   scanningPc = false,
   onScanPc,
   onImportDiscoveredVersion,
   onImportDiscoveredBuild,
-  onPickAvatar,
-  onOpenSkinStudio,
   onNavigate,
 }: HomePageProps) {
   const enabledModsCount = installedMods.filter((m) => m.enabled).length;
@@ -407,17 +395,6 @@ export function HomePage({
                   >
                     <FolderOpen size={16} />
                   </button>
-                  {onExportPack && (
-                    <button
-                      className="studio-btn"
-                      style={{ padding: "14px 15px", borderRadius: 14 }}
-                      onClick={() => onExportPack(activeInstance.id)}
-                      title="Экспорт сборки Minecraft (.zip / .mrpack)"
-                    >
-                      <Archive size={15} color="var(--accent)" />
-                      Экспорт
-                    </button>
-                  )}
                 </div>
               </div>
             </>
@@ -580,30 +557,13 @@ export function HomePage({
               >
                 АКТИВНЫЙ ПРОФИЛЬ
               </span>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {activeAccount && (
-                  <button
-                    className="studio-btn"
-                    style={{ padding: "4px 9px", fontSize: 11.5 }}
-                    onClick={() => (onOpenSkinStudio ? onOpenSkinStudio() : onNavigate("accounts"))}
-                    title="Открыть настройки скина"
-                  >
-                    <Shirt size={12} color="#FF4D79" />
-                    Скин
-                  </button>
-                )}
-                {activeAccount && onPickAvatar && (
-                  <button
-                    className="studio-btn"
-                    style={{ padding: "4px 9px", fontSize: 11.5 }}
-                    onClick={() => onPickAvatar(activeAccount.id)}
-                    title="Загрузить свою аватарку"
-                  >
-                    <Camera size={12} />
-                    Фото
-                  </button>
-                )}
-              </div>
+              <button
+                className="studio-btn"
+                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                onClick={() => onNavigate("accounts")}
+              >
+                Сменить
+              </button>
             </div>
 
             {activeAccount ? (
@@ -726,57 +686,6 @@ export function HomePage({
                   БЫСТРЫЙ ВЫБОР СБОРОК
                 </span>
                 <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                  {instances.length > 1 && (
-                    <div style={{ display: "inline-flex", gap: 4 }}>
-                      <button
-                        type="button"
-                        aria-label="Предыдущая сборка"
-                        className="studio-btn"
-                        style={{ padding: "4px 6px", borderRadius: 999 }}
-                        onClick={() => {
-                          const cur = instances.findIndex(
-                            (i) => i.id === activeInstance?.id
-                          );
-                          const prevIdx = wrapDeckIndex(
-                            (cur >= 0 ? cur : 0) - 1,
-                            instances.length
-                          );
-                          onSelectInstance(instances[prevIdx].id);
-                        }}
-                      >
-                        <ChevronLeft size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Следующая сборка"
-                        className="studio-btn"
-                        style={{ padding: "4px 6px", borderRadius: 999 }}
-                        onClick={() => {
-                          const cur = instances.findIndex(
-                            (i) => i.id === activeInstance?.id
-                          );
-                          const nextIdx = wrapDeckIndex(
-                            (cur >= 0 ? cur : 0) + 1,
-                            instances.length
-                          );
-                          onSelectInstance(instances[nextIdx].id);
-                        }}
-                      >
-                        <ChevronRight size={13} />
-                      </button>
-                    </div>
-                  )}
-                  {onImportPack && (
-                    <button
-                      className="studio-btn"
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
-                      onClick={onImportPack}
-                      title="Импорт сборки (.zip / .mrpack)"
-                    >
-                      <Upload size={12} />
-                      Импорт
-                    </button>
-                  )}
                   <button
                     className="studio-btn"
                     style={{ padding: "4px 10px", fontSize: 11.5 }}
