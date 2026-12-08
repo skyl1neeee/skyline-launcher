@@ -50,17 +50,15 @@ export function Sidebar({
   return (
     <aside
       style={{
-        width: 226,
+        width: 224,
         flexShrink: 0,
         display: "flex",
         flexDirection: "column",
         justifyContent: "space-between",
         padding: "14px 11px",
-        borderRight: "1px solid rgba(255,255,255,0.1)",
-        background:
-          "linear-gradient(180deg, rgba(20, 24, 34, 0.56) 0%, rgba(10, 13, 20, 0.68) 100%)",
+        borderRight: "1px solid rgba(255,255,255,0.065)",
+        background: "rgba(14, 17, 24, 0.86)",
         backdropFilter: "blur(var(--glass-blur))",
-        boxShadow: "inset -1px 0 0 rgba(255,255,255,0.05)",
         position: "relative",
         zIndex: 20,
       }}
@@ -83,9 +81,10 @@ export function Sidebar({
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
-              <button
+              <motion.button
                 key={item.id}
                 onClick={() => onSelectTab(item.id)}
+                whileTap={{ scale: 0.985 }}
                 data-cursor="pointer"
                 className={active ? undefined : "sidebar-nav-btn"}
                 style={{
@@ -95,30 +94,27 @@ export function Sidebar({
                   justifyContent: "space-between",
                   width: "100%",
                   padding: "9px 12px",
-                  borderRadius: 11,
+                  borderRadius: 10,
                   border: "none",
                   background: "transparent",
-                  color: active ? "#F8FAFC" : "var(--text-secondary)",
+                  color: active ? "#F1F5F9" : "var(--text-secondary)",
                   fontSize: 13,
                   fontWeight: active ? 600 : 500,
                   fontFamily: "var(--font-sans)",
                   textAlign: "left",
-                  transition: "color 0.2s ease, background 0.2s ease",
+                  transition: "color 0.18s ease, background 0.18s ease",
                 }}
               >
                 {active && (
                   <motion.div
                     layoutId="nav-active-pill"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
+                    transition={{ type: "spring", stiffness: 440, damping: 34 }}
                     style={{
                       position: "absolute",
                       inset: 0,
-                      borderRadius: 11,
-                      background:
-                        "linear-gradient(135deg, rgba(255,255,255,0.14) 0%, rgba(var(--accent-rgb), 0.16) 55%, rgba(0,0,0,0.22) 100%)",
-                      border: "1px solid rgba(var(--accent-rgb), 0.45)",
-                      boxShadow:
-                        "inset 0 1px 0 rgba(255,255,255,0.28), 0 6px 18px rgba(var(--accent-rgb), 0.16)",
+                      borderRadius: 10,
+                      background: "rgba(var(--accent-rgb), 0.11)",
+                      border: "1px solid rgba(var(--accent-rgb), 0.24)",
                       zIndex: 0,
                     }}
                   >
@@ -126,12 +122,11 @@ export function Sidebar({
                       style={{
                         position: "absolute",
                         left: 4,
-                        top: 7,
-                        bottom: 7,
-                        width: 3,
+                        top: 8,
+                        bottom: 8,
+                        width: 2.5,
                         borderRadius: 999,
                         background: "var(--accent)",
-                        boxShadow: "0 0 10px var(--accent)",
                       }}
                     />
                   </motion.div>
@@ -161,8 +156,8 @@ export function Sidebar({
                       padding: "2px 7px",
                       borderRadius: 999,
                       background: active
-                        ? "rgba(var(--accent-rgb), 0.22)"
-                        : "rgba(255,255,255,0.07)",
+                        ? "rgba(var(--accent-rgb), 0.18)"
+                        : "rgba(255,255,255,0.06)",
                       color: active ? "var(--accent)" : "var(--text-secondary)",
                     }}
                   >
@@ -179,7 +174,7 @@ export function Sidebar({
                       fontSize: 10.5,
                       padding: "2px 7px",
                       borderRadius: 999,
-                      background: "rgba(var(--accent-rgb), 0.18)",
+                      background: "rgba(var(--accent-rgb), 0.16)",
                       color: "var(--accent)",
                     }}
                   >
@@ -196,11 +191,10 @@ export function Sidebar({
                       height: 7,
                       borderRadius: "50%",
                       background: "var(--accent)",
-                      boxShadow: "0 0 10px var(--accent)",
                     }}
                   />
                 )}
-              </button>
+              </motion.button>
             );
           })}
         </nav>

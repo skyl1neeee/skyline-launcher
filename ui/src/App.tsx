@@ -49,7 +49,7 @@ interface ToastMsg {
   isError: boolean;
 }
 
-function hexToRgbTuple(hex: string): string {
+function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "").trim();
   const full =
     clean.length === 3
@@ -59,30 +59,38 @@ function hexToRgbTuple(hex: string): string {
           .join("")
       : clean;
   const num = parseInt(full, 16);
-  if (Number.isNaN(num)) return "163, 255, 18";
-  const r = (num >> 16) & 255;
-  const g = (num >> 8) & 255;
-  const b = num & 255;
+  if (Number.isNaN(num)) return [124, 156, 255];
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function hexToRgbTuple(hex: string): string {
+  const [r, g, b] = parseHexRgb(hex);
   return `${r}, ${g}, ${b}`;
+}
+
+function accentForegroundForHex(hex: string): string {
+  const [r, g, b] = parseHexRgb(hex);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.68 ? "#090D14" : "#FFFFFF";
 }
 
 function applyThemeToDocument(theme: ThemeSettings) {
   const root = document.documentElement.style;
-  root.setProperty("--accent", theme.accent_hex || "#A3FF12");
-  root.setProperty("--accent-2", theme.accent_secondary_hex || "#45FF2A");
-  root.setProperty("--accent-rgb", hexToRgbTuple(theme.accent_hex || "#A3FF12"));
-  root.setProperty(
-    "--accent2-rgb",
-    hexToRgbTuple(theme.accent_secondary_hex || "#45FF2A")
-  );
-  root.setProperty("--glass-blur", `${theme.glass_blur ?? 24}px`);
-  root.setProperty("--glass-alpha", `${((theme.glass_opacity ?? 62) / 100).toFixed(2)}`);
-  root.setProperty("--bg-blur", `${theme.bg_blur ?? 8}px`);
-  root.setProperty("--card-radius", `${theme.card_radius ?? 18}px`);
-  root.setProperty("--sheen-alpha", theme.metallic_sheen ? "0.11" : "0.02");
+  const accent = theme.accent_hex || "#7C9CFF";
+  const accent2 = theme.accent_secondary_hex || "#5B7CFA";
+  root.setProperty("--accent", accent);
+  root.setProperty("--accent-2", accent2);
+  root.setProperty("--accent-rgb", hexToRgbTuple(accent));
+  root.setProperty("--accent2-rgb", hexToRgbTuple(accent2));
+  root.setProperty("--btn-accent-fg", accentForegroundForHex(accent));
+  root.setProperty("--glass-blur", `${theme.glass_blur ?? 16}px`);
+  root.setProperty("--glass-alpha", `${((theme.glass_opacity ?? 82) / 100).toFixed(2)}`);
+  root.setProperty("--bg-blur", `${theme.bg_blur ?? 4}px`);
+  root.setProperty("--card-radius", `${theme.card_radius ?? 14}px`);
+  root.setProperty("--sheen-alpha", theme.metallic_sheen ? "0.06" : "0.015");
   root.setProperty(
     "--bevel-border",
-    theme.metallic_sheen ? "rgba(255, 255, 255, 0.17)" : "rgba(255, 255, 255, 0.08)"
+    theme.metallic_sheen ? "rgba(255, 255, 255, 0.12)" : "rgba(255, 255, 255, 0.075)"
   );
 }
 
@@ -732,10 +740,10 @@ export function App() {
             <AnimatePresence mode="wait">
               <motion.div
                 key={activeTab}
-                initial={{ opacity: 0, y: 10 }}
+                initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
                 style={{
                   flex: 1,
                   minHeight: 0,
@@ -1151,11 +1159,11 @@ export function App() {
               padding: "12px 16px",
               borderRadius: 14,
               background: toast.isError
-                ? "rgba(88, 18, 32, 0.9)"
-                : "rgba(15, 28, 12, 0.9)",
+                ? "rgba(88, 18, 32, 0.92)"
+                : "rgba(18, 22, 31, 0.94)",
               borderColor: toast.isError
-                ? "rgba(251, 113, 133, 0.55)"
-                : "rgba(var(--accent-rgb), 0.55)",
+                ? "rgba(251, 113, 133, 0.5)"
+                : "rgba(var(--accent-rgb), 0.36)",
               color: "#F8FAFC",
               fontSize: 13,
               lineHeight: 1.4,

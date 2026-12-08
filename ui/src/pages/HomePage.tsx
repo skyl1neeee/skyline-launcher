@@ -146,10 +146,17 @@ export function HomePage({
         }}
       >
         {/* HERO BUILD SHOWCASE */}
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          style={{ display: "flex", minWidth: 0 }}
+        >
         <SpotlightCard
           tilt={tiltEnabled}
           spotlight={spotlightEnabled}
           style={{
+            flex: 1,
             padding: 28,
             display: "flex",
             flexDirection: "column",
@@ -165,23 +172,23 @@ export function HomePage({
               top: -20,
               width: 320,
               height: 320,
-              opacity: 0.28,
+              opacity: 0.14,
               pointerEvents: "none",
             }}
           >
             <svg viewBox="0 0 200 200" fill="none">
               <path
                 d="M100 18L170 58V138L100 178L30 138V58L100 18Z"
-                stroke="var(--accent)"
-                strokeWidth="1.3"
+                stroke="rgba(var(--accent-rgb), 0.55)"
+                strokeWidth="1.2"
               />
               <path
                 d="M100 42L148 70V126L100 154L52 126V70L100 42Z"
-                stroke="rgba(255,255,255,0.45)"
+                stroke="rgba(255,255,255,0.28)"
                 strokeWidth="1"
                 strokeDasharray="4 4"
               />
-              <path d="M100 18V178M30 58L170 138M170 58L30 138" stroke="rgba(255,255,255,0.22)" />
+              <path d="M100 18V178M30 58L170 138M170 58L30 138" stroke="rgba(255,255,255,0.16)" />
             </svg>
           </div>
 
@@ -238,7 +245,7 @@ export function HomePage({
                   </button>
                 </div>
 
-                {/* Big Editorial Version Number (Metallic Silver-Lime Bevel) */}
+                {/* Big Editorial Version Number */}
                 <div style={{ marginTop: 24 }}>
                   <div
                     className="font-display"
@@ -248,10 +255,10 @@ export function HomePage({
                       lineHeight: 0.96,
                       letterSpacing: "-0.03em",
                       background:
-                        "linear-gradient(155deg, #FFFFFF 12%, #D4D8DF 48%, var(--accent) 100%)",
+                        "linear-gradient(155deg, #FFFFFF 22%, #D8E1EE 68%, var(--accent) 100%)",
                       WebkitBackgroundClip: "text",
                       WebkitTextFillColor: "transparent",
-                      filter: "drop-shadow(0 6px 18px rgba(0,0,0,0.6))",
+                      filter: "drop-shadow(0 4px 12px rgba(0,0,0,0.4))",
                     }}
                   >
                     {activeInstance.mc_version}
@@ -537,9 +544,15 @@ export function HomePage({
             </div>
           )}
         </SpotlightCard>
+        </motion.div>
 
         {/* RIGHT EDITORIAL STACK */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] }}
+          style={{ display: "flex", flexDirection: "column", gap: 16 }}
+        >
           {/* Active Player Card */}
           <SpotlightCard style={{ padding: 18, borderRadius: 20 }}>
             <div
@@ -806,10 +819,15 @@ export function HomePage({
               )}
             </div>
           </SpotlightCard>
-        </div>
+        </motion.div>
       </div>
 
       {/* Bottom Featured Mods Strip */}
+      <motion.div
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.28, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
+      >
       <SpotlightCard spotlight={spotlightEnabled} style={{ padding: 18 }}>
         <div
           style={{
@@ -873,6 +891,7 @@ export function HomePage({
           </div>
         )}
       </SpotlightCard>
+      </motion.div>
     </div>
   );
 }

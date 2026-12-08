@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Minus, Square, Copy, X } from "lucide-react";
 import { api } from "../api";
-import skylineIcon from "../assets/skyline-icon.png";
 import type { Instance } from "../types";
 
 interface TitleBarProps {
@@ -30,37 +29,24 @@ export function TitleBar({
     <header
       data-tauri-drag-region
       style={{
-        height: 48,
+        height: 46,
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        padding: "0 14px 0 16px",
-        borderBottom: "1px solid rgba(255,255,255,0.12)",
-        background:
-          "linear-gradient(180deg, rgba(26, 31, 42, 0.78) 0%, rgba(12, 15, 22, 0.74) 100%)",
-        backdropFilter: "blur(22px)",
-        boxShadow: "inset 0 1px 0 rgba(255,255,255,0.14)",
+        padding: "0 14px 0 18px",
+        borderBottom: "1px solid rgba(255,255,255,0.06)",
+        background: "rgba(12, 15, 22, 0.88)",
+        backdropFilter: "blur(16px)",
         position: "relative",
         zIndex: 50,
         flexShrink: 0,
       }}
     >
-      {/* Left: Brand with Skyline S Icon */}
+      {/* Left: Minimal Typographic Brand */}
       <div
         data-tauri-drag-region
-        style={{ display: "flex", alignItems: "center", gap: 10 }}
+        style={{ display: "flex", alignItems: "center", gap: 9 }}
       >
-        <img
-          src={skylineIcon}
-          alt="Skyline"
-          data-tauri-drag-region
-          style={{
-            width: 26,
-            height: 26,
-            borderRadius: 7,
-            boxShadow: "0 0 14px rgba(var(--accent-rgb), 0.32)",
-          }}
-        />
         <span
           data-tauri-drag-region
           className="font-display"
@@ -68,7 +54,7 @@ export function TitleBar({
             fontSize: 13,
             fontWeight: 700,
             letterSpacing: "0.08em",
-            color: "#F8FAFC",
+            color: "#F1F5F9",
           }}
         >
           SKYLINE
@@ -80,9 +66,9 @@ export function TitleBar({
             fontSize: 10,
             padding: "2px 8px",
             borderRadius: 999,
-            background: "rgba(var(--accent-rgb), 0.14)",
-            color: "var(--accent)",
-            border: "1px solid rgba(var(--accent-rgb), 0.35)",
+            background: "rgba(255, 255, 255, 0.05)",
+            color: "var(--text-secondary)",
+            border: "1px solid rgba(255, 255, 255, 0.09)",
             letterSpacing: "0.06em",
           }}
         >

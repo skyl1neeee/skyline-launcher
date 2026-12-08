@@ -9,27 +9,27 @@ export const THEME_PRESETS: {
   accent: string;
   secondary: string;
 }[] = [
-  { id: "acid-lime", name: "Кислотный лайм", accent: "#A3FF12", secondary: "#45FF2A" },
-  { id: "toxic-neon", name: "Токсичный неон", accent: "#39FF14", secondary: "#00E5A3" },
-  { id: "volt-citrus", name: "Вольфрамовый цитрус", accent: "#D9FF00", secondary: "#84CC16" },
-  { id: "cobalt-ice", name: "Кобальтовый лёд", accent: "#38BDF8", secondary: "#3B82F6" },
-  { id: "plasma-violet", name: "Ультрафиолет", accent: "#C084FC", secondary: "#8B5CF6" },
-  { id: "solar-ember", name: "Пламенный янтарь", accent: "#FB923C", secondary: "#F59E0B" },
+  { id: "antigravity", name: "Antigravity", accent: "#7C9CFF", secondary: "#5B7CFA" },
+  { id: "slate-blue", name: "Спокойный синий", accent: "#60A5FA", secondary: "#3B82F6" },
+  { id: "soft-emerald", name: "Тихий изумруд", accent: "#34D399", secondary: "#10B981" },
+  { id: "muted-violet", name: "Дымчатый аметист", accent: "#A78BFA", secondary: "#8B5CF6" },
+  { id: "graphite", name: "Графит", accent: "#94A3B8", secondary: "#64748B" },
+  { id: "soft-rose", name: "Мягкий коралл", accent: "#FB7185", secondary: "#F43F5E" },
 ];
 
 export const DEFAULT_THEME: ThemeSettings = {
-  preset_id: "acid-lime",
-  accent_hex: "#A3FF12",
-  accent_secondary_hex: "#45FF2A",
-  backdrop_style: "skyline",
+  preset_id: "antigravity",
+  accent_hex: "#7C9CFF",
+  accent_secondary_hex: "#5B7CFA",
+  backdrop_style: "antigravity",
   custom_bg_path: null,
-  glass_blur: 24,
-  glass_opacity: 62,
-  bg_blur: 8,
-  card_radius: 18,
-  metallic_sheen: true,
+  glass_blur: 16,
+  glass_opacity: 82,
+  bg_blur: 4,
+  card_radius: 14,
+  metallic_sheen: false,
   spotlight_enabled: true,
-  tilt_enabled: true,
+  tilt_enabled: false,
 };
 
 interface CustomizationPageProps {
@@ -195,9 +195,10 @@ export function CustomizationPage({
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             {(
               [
+                { id: "antigravity", label: "Чистый Antigravity" },
+                { id: "obsidian", label: "Глубокий графит" },
                 { id: "skyline", label: "Skyline Город" },
                 { id: "matrix", label: "Неон-сетка" },
-                { id: "obsidian", label: "Глубокий графит" },
                 { id: "custom-image", label: "Свой фон" },
               ] as const
             ).map((bg) => {

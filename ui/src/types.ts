@@ -17,7 +17,7 @@ export interface ThemeSettings {
   preset_id: string;
   accent_hex: string;
   accent_secondary_hex: string;
-  backdrop_style: "skyline" | "matrix" | "obsidian" | "custom-image" | string;
+  backdrop_style: "antigravity" | "skyline" | "matrix" | "obsidian" | "custom-image" | string;
   custom_bg_path: string | null;
   glass_blur: number;
   glass_opacity: number;

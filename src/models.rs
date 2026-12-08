@@ -142,18 +142,18 @@ pub struct ThemeSettings {
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
-            preset_id: "acid-lime".to_string(),
-            accent_hex: "#A3FF12".to_string(),
-            accent_secondary_hex: "#45FF2A".to_string(),
-            backdrop_style: "skyline".to_string(),
+            preset_id: "antigravity".to_string(),
+            accent_hex: "#7C9CFF".to_string(),
+            accent_secondary_hex: "#5B7CFA".to_string(),
+            backdrop_style: "antigravity".to_string(),
             custom_bg_path: None,
-            glass_blur: 24,
-            glass_opacity: 62,
-            bg_blur: 8,
-            card_radius: 18,
-            metallic_sheen: true,
+            glass_blur: 16,
+            glass_opacity: 82,
+            bg_blur: 4,
+            card_radius: 14,
+            metallic_sheen: false,
             spotlight_enabled: true,
-            tilt_enabled: true,
+            tilt_enabled: false,
         }
     }
 }

@@ -9,8 +9,16 @@ pub fn load_config() -> LauncherConfig {
     let path = config_file_path();
     if let Ok(content) = std::fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&content) {
+            let mut migrated = false;
             if cfg.data_dir.as_os_str().is_empty() {
                 cfg.data_dir = default_data_dir();
+                migrated = true;
+            }
+            if cfg.theme.preset_id == "acid-lime"
+                && cfg.theme.accent_hex.eq_ignore_ascii_case("#A3FF12")
+            {
+                cfg.theme = crate::models::ThemeSettings::default();
+                migrated = true;
             }
             if !cfg.instances.iter().any(|i| i.engine == GameEngine::RustHorizon) {
                 if crate::horizon::detect_local_horizon_root().is_some() {
@@ -24,8 +32,11 @@ pub fn load_config() -> LauncherConfig {
                         Some("local".to_string()),
                     );
                     cfg.instances.push(horizon_starter);
-                    let _ = save_config(&cfg);
+                    migrated = true;
                 }
+            }
+            if migrated {
+                let _ = save_config(&cfg);
             }
             return cfg;
         }

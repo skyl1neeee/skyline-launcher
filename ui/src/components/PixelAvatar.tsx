@@ -132,7 +132,7 @@ export function PixelAvatar({
     kind === "Microsoft"
       ? "#22C55E"
       : kind === "SkylineCloud"
-      ? "#A3FF12"
+      ? "#7C9CFF"
       : kind === "ElyBy"
       ? "#38BDF8"
       : EYE_COLORS[(seed >>> 8) % EYE_COLORS.length] ?? EYE_COLORS[0];

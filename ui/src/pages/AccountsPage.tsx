@@ -311,10 +311,10 @@ export function AccountsPage({
           cloudMode === "register"
             ? "Регистрация в облаке Skyline — бесплатно и с друзьями"
             : "Войдите в свой аккаунт Skyline Cloud",
-        accentColor: "#A3FF12",
-        accentGlow: "rgba(163, 255, 18, 0.3)",
+        accentColor: "#7C9CFF",
+        accentGlow: "rgba(124, 156, 255, 0.26)",
         headerGradient:
-          "linear-gradient(145deg, #16231C 0%, #1E2B24 52%, #111820 100%)",
+          "linear-gradient(145deg, #161C2B 0%, #1C2336 52%, #111520 100%)",
         brandIcon: <Crown size={18} />,
         medallionIcon: <Cloud size={22} />,
         renderContent: () => (
@@ -398,8 +398,8 @@ export function AccountsPage({
                 marginTop: 4,
                 background:
                   "linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%)",
-                color: "#061202",
-                boxShadow: "0 10px 26px rgba(var(--accent-rgb), 0.34)",
+                color: "var(--btn-accent-fg, #FFFFFF)",
+                boxShadow: "0 8px 22px rgba(var(--accent-rgb), 0.28)",
               }}
             >
               {cloudMode === "register" ? <UserPlus size={15} /> : <LogIn size={15} />}

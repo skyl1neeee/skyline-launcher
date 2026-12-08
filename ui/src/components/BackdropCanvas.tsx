@@ -36,18 +36,20 @@ export function BackdropCanvas({
               width: "100%",
               height: "100%",
               background:
-                "radial-gradient(ellipse 70% 55% at 50% 100%, rgba(var(--accent-rgb), 0.22), transparent 72%), linear-gradient(180deg, #05070B 0%, #0A100E 100%)",
+                "radial-gradient(ellipse 70% 55% at 50% 100%, rgba(var(--accent-rgb), 0.18), transparent 72%), linear-gradient(180deg, #07090E 0%, #0B1018 100%)",
             }}
           />
-        ) : (
+        ) : style === "obsidian" ? (
           <div
             style={{
               width: "100%",
               height: "100%",
               background:
-                "radial-gradient(ellipse 60% 50% at 20% 15%, rgba(var(--accent-rgb), 0.08), #07090D 75%)",
+                "radial-gradient(ellipse 60% 50% at 20% 15%, rgba(var(--accent-rgb), 0.06), #0B0D12 75%)",
             }}
           />
+        ) : (
+          <AntigravityBackdrop />
         )}
       </div>
 
@@ -55,9 +57,32 @@ export function BackdropCanvas({
       {theme.spotlight_enabled && (
         <div ref={spotlightRef} className="ambient-spotlight" />
       )}
-      {style !== "obsidian" && <div className="ambient-grid" />}
+      {(style === "skyline" || style === "matrix") && <div className="ambient-grid" />}
       <div className="ambient-vignette" />
       <div className="ambient-noise" />
+    </div>
+  );
+}
+
+function AntigravityBackdrop() {
+  return (
+    <div
+      style={{
+        width: "100%",
+        height: "100%",
+        position: "relative",
+        background:
+          "linear-gradient(180deg, #0B0D12 0%, #0D1017 55%, #0B0E14 100%)",
+      }}
+    >
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          background:
+            "radial-gradient(ellipse 62% 42% at 50% -8%, rgba(var(--accent-rgb), 0.09), transparent 72%), radial-gradient(ellipse 46% 36% at 84% 100%, rgba(91, 124, 250, 0.045), transparent 70%)",
+        }}
+      />
     </div>
   );
 }
