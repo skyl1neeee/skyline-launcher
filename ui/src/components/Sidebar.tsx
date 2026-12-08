@@ -4,6 +4,7 @@ import {
   Layers,
   Package,
   Shirt,
+  Gamepad2,
   Users,
   UserCheck,
   Palette,
@@ -18,6 +19,7 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   activeAccount: Account | null;
+  isDbAuthenticated: boolean;
   avatarDataUrls?: Record<string, string>;
   skinDataUrls?: Record<string, string>;
   modsCount: number;
@@ -25,11 +27,17 @@ interface SidebarProps {
   isLaunching: boolean;
 }
 
-const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ size?: number }> }[] = [
+const NAV_ITEMS: {
+  id: NavTab;
+  label: string;
+  icon: React.ComponentType<{ size?: number }>;
+  requiresDb?: boolean;
+}[] = [
   { id: "home", label: "Главная", icon: Compass },
   { id: "profiles", label: "Сборки", icon: Layers },
   { id: "mods", label: "Моды", icon: Package },
   { id: "skins", label: "Скины", icon: Shirt },
+  { id: "play_together", label: "Играть вместе", icon: Gamepad2, requiresDb: true },
   { id: "friends", label: "Друзья", icon: Users },
   { id: "accounts", label: "Аккаунты", icon: UserCheck },
   { id: "customize", label: "Кастомизация", icon: Palette },
@@ -41,6 +49,7 @@ export function Sidebar({
   activeTab,
   onSelectTab,
   activeAccount,
+  isDbAuthenticated,
   avatarDataUrls = {},
   skinDataUrls = {},
   modsCount,
@@ -77,7 +86,7 @@ export function Sidebar({
         </div>
 
         <nav style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-          {NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.filter((item) => !item.requiresDb || isDbAuthenticated).map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -263,6 +272,9 @@ export function Sidebar({
                     : activeAccount.kind === "ElyBy"
                     ? "ELY.BY"
                     : "OFFLINE"}
+                  {activeAccount.cloud_username && activeAccount.kind !== "SkylineCloud"
+                    ? ` · @${activeAccount.cloud_username}`
+                    : ""}
                 </div>
               </div>
               <ChevronRight size={15} color="#64748B" />

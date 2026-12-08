@@ -11,20 +11,23 @@ import {
   Eye,
   EyeOff,
   Gamepad2,
+  Link2,
   LogIn,
   RotateCcw,
   Shield,
   Trash2,
+  Unlink,
   UserPlus,
 } from "lucide-react";
 import { api } from "../api";
-import type { Account, AccountsMutationDto } from "../types";
+import type { Account, AccountsMutationDto, LinkedAccountDto } from "../types";
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { SkinViewerCanvas } from "../components/SkinViewerCanvas";
 import { SwipeCardDeck } from "../components/SwipeCardDeck";
 import type { SwipeDeckCardItem } from "../components/SwipeCardDeck";
+import { FirstTimeTagModal } from "../components/FirstTimeTagModal";
 
 const RANDOM_PREFIXES = ["Obsidian", "Jade", "Nether", "Ender", "Vortex", "Astra", "Frost", "Krypton"];
 const RANDOM_SUFFIXES = ["Craft", "Blade", "Fox", "Runner", "Knight", "Core", "Walker", "Pulse"];
@@ -36,12 +39,17 @@ interface AccountsPageProps {
   skinDataUrls: Record<string, string>;
   onCloudRegister: (username: string, password: string, email: string | null) => Promise<void>;
   onCloudLogin: (login: string, password: string) => Promise<void>;
-  onCreateOffline: (nick: string) => Promise<void>;
+  onCreateOffline: (nick: string) => Promise<Account | null>;
   onLoginEly: (
     login: string,
     pass: string,
     totp: string | null
-  ) => Promise<{ ok: boolean; needsTwoFactor: boolean; error: string | null }>;
+  ) => Promise<{
+    ok: boolean;
+    needsTwoFactor: boolean;
+    error: string | null;
+    account?: Account | null;
+  }>;
   onSelectAccount: (id: string) => void;
   onDeleteAccount: (id: string) => void;
   onPickAvatar: (id: string) => Promise<void>;
@@ -92,10 +100,73 @@ export function AccountsPage({
   const [showAddAccount, setShowAddAccount] = useState(accounts.length === 0);
   const [msBusy, setMsBusy] = useState(false);
   const [msError, setMsError] = useState<string | null>(null);
+  const [linkedAccounts, setLinkedAccounts] = useState<LinkedAccountDto[]>([]);
+  const [linkBusyId, setLinkBusyId] = useState<string | null>(null);
+  const [pendingTagPrompt, setPendingTagPrompt] = useState<{
+    accountId: string;
+    providerLabel: string;
+    suggestedTag: string;
+  } | null>(null);
   const syncedIdsRef = useRef<Set<string>>(new Set());
 
   const activeAccount =
     accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
+
+  const activeIsDbConnected = Boolean(
+    activeAccount &&
+      activeAccount.remote_user_id &&
+      (activeAccount.kind === "SkylineCloud" || activeAccount.cloud_access_token)
+  );
+
+  const loadLinkedAccounts = async () => {
+    if (!activeIsDbConnected) {
+      setLinkedAccounts([]);
+      return;
+    }
+    try {
+      const list = await api.cloudListLinked();
+      setLinkedAccounts(list);
+    } catch {
+      // non-fatal
+    }
+  };
+
+  useEffect(() => {
+    loadLinkedAccounts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAccount?.id, activeAccount?.remote_user_id, activeAccount?.cloud_access_token]);
+
+  const providerTitle = (kind: Account["kind"] | string) => {
+    if (kind === "ElyBy" || kind === "elyby") return "Ely.by";
+    if (kind === "Microsoft" || kind === "microsoft") return "Mojang / Microsoft";
+    if (kind === "SkylineCloud" || kind === "skyline") return "Skyline Cloud";
+    return "Оффлайн";
+  };
+
+  const resolveAccountInDb = async (acc: Account) => {
+    try {
+      const res = await api.cloudOAuthResolve(acc.id);
+      if (res.needs_nickname) {
+        setPendingTagPrompt({
+          accountId: acc.id,
+          providerLabel: providerTitle(acc.kind),
+          suggestedTag: res.suggested_username || acc.username,
+        });
+      } else if (res.config) {
+        onAccountsMutated({
+          config: res.config,
+          avatar_data_urls: res.avatar_data_urls || {},
+          skin_data_urls: res.skin_data_urls || {},
+        });
+        setLinkedAccounts(res.linked_accounts);
+        const tag =
+          res.config.accounts.find((a) => a.id === acc.id)?.cloud_username || acc.username;
+        onToast(`Вход в единый профиль @${tag} выполнен!`);
+      }
+    } catch (e) {
+      onToast(`Не удалось связать профиль с БД: ${e}`, true);
+    }
+  };
 
   // Automatically sync skin from Ely.by / Mojang once per session for existing accounts missing a skin.
   useEffect(() => {
@@ -211,8 +282,11 @@ export function AccountsPage({
     }
     setCreatingOffline(true);
     try {
-      await onCreateOffline(offlineNick);
+      const created = await onCreateOffline(offlineNick);
       setOfflineNick("");
+      if (created && !created.cloud_access_token) {
+        await resolveAccountInDb(created);
+      }
     } finally {
       setCreatingOffline(false);
     }
@@ -232,6 +306,9 @@ export function AccountsPage({
         setElyPassword("");
         setElyTotp("");
         setNeeds2fa(false);
+        if (res.account && !res.account.cloud_access_token) {
+          await resolveAccountInDb(res.account);
+        }
       } else {
         if (res.needsTwoFactor) setNeeds2fa(true);
         setElyError(res.error);
@@ -618,6 +695,12 @@ export function AccountsPage({
                   onAccountsMutated(dto);
                   setShowAddAccount(false);
                   onToast("Официальный аккаунт Mojang подключён!");
+                  const msAcc = dto.config.accounts.find(
+                    (a) => a.id === dto.config.selected_account_id
+                  );
+                  if (msAcc && !msAcc.cloud_access_token) {
+                    await resolveAccountInDb(msAcc);
+                  }
                 } catch (e) {
                   setMsError(e instanceof Error ? e.message : String(e));
                 } finally {
@@ -944,6 +1027,201 @@ export function AccountsPage({
           СОХРАНЁННЫЕ АККАУНТЫ ({accounts.length})
         </div>
 
+        {/* Unified DB Multi-Linking Panel */}
+        {activeAccount && (
+          <SpotlightCard
+            style={{
+              padding: "14px 16px",
+              borderRadius: 16,
+              marginBottom: 14,
+              borderColor: activeIsDbConnected
+                ? "rgba(var(--accent-rgb), 0.3)"
+                : "rgba(245, 158, 11, 0.3)",
+            }}
+          >
+            {activeIsDbConnected ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Link2 size={15} color="var(--accent)" />
+                    <span style={{ fontWeight: 700, fontSize: 13.5, color: "#F1F5F9" }}>
+                      Единый профиль БД: @{activeAccount.cloud_username || activeAccount.username}
+                    </span>
+                    <span
+                      className="font-mono"
+                      style={{
+                        fontSize: 10,
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        background: "rgba(52, 211, 153, 0.14)",
+                        color: "#34D399",
+                      }}
+                    >
+                      ПОДКЛЮЧЁН К БД
+                    </span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    Привязано способов входа: {linkedAccounts.length || 1}
+                  </span>
+                </div>
+
+                {linkedAccounts.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {linkedAccounts.map((la) => (
+                      <div
+                        key={la.id}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "6px 10px",
+                          borderRadius: 10,
+                          background: "rgba(255,255,255,0.04)",
+                          border: "1px solid rgba(255,255,255,0.08)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "#F1F5F9" }}>
+                          {providerTitle(la.provider)}
+                        </span>
+                        <span className="font-mono" style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                          {la.provider_username}
+                        </span>
+                        {linkedAccounts.length > 1 && (
+                          <button
+                            type="button"
+                            title="Отвязать провайдер"
+                            disabled={linkBusyId === la.id}
+                            onClick={async () => {
+                              setLinkBusyId(la.id);
+                              try {
+                                const dto = await api.cloudUnlinkAccount(
+                                  la.provider,
+                                  la.provider_account_id
+                                );
+                                onAccountsMutated({
+                                  config: dto.config,
+                                  avatar_data_urls: dto.avatar_data_urls,
+                                  skin_data_urls: dto.skin_data_urls,
+                                });
+                                setLinkedAccounts(dto.linked_accounts);
+                                onToast(`Провайдер ${providerTitle(la.provider)} отвязан`);
+                              } catch (e) {
+                                onToast(String(e), true);
+                              } finally {
+                                setLinkBusyId(null);
+                              }
+                            }}
+                            style={{
+                              background: "none",
+                              border: "none",
+                              color: "#FDA4AF",
+                              cursor: "pointer",
+                              padding: 2,
+                              display: "inline-flex",
+                            }}
+                          >
+                            <Unlink size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Other local accounts available to link */}
+                {accounts.some((other) => other.remote_user_id !== activeAccount.remote_user_id) && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      paddingTop: 6,
+                      borderTop: "1px solid rgba(255,255,255,0.06)",
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Привязать другой аккаунт к этому профилю:
+                    </span>
+                    {accounts
+                      .filter((other) => other.remote_user_id !== activeAccount.remote_user_id)
+                      .map((other) => (
+                        <button
+                          key={other.id}
+                          type="button"
+                          className="studio-btn"
+                          style={{ padding: "5px 10px", fontSize: 11.5 }}
+                          disabled={linkBusyId === other.id}
+                          onClick={async () => {
+                            setLinkBusyId(other.id);
+                            try {
+                              const dto = await api.cloudLinkAccount(other.id);
+                              onAccountsMutated({
+                                config: dto.config,
+                                avatar_data_urls: dto.avatar_data_urls,
+                                skin_data_urls: dto.skin_data_urls,
+                              });
+                              setLinkedAccounts(dto.linked_accounts);
+                              onToast(
+                                `Аккаунт «${other.username}» (${providerTitle(other.kind)}) привязан к вашему профилю!`
+                              );
+                            } catch (e) {
+                              onToast(String(e), true);
+                            } finally {
+                              setLinkBusyId(null);
+                            }
+                          }}
+                        >
+                          <Link2 size={12} />
+                          {linkBusyId === other.id
+                            ? "Привязка..."
+                            : `${other.username} (${providerTitle(other.kind)})`}
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5, color: "#F1F5F9" }}>
+                    Профиль «{activeAccount.username}» ещё не привязан к базе данных
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                    Задайте уникальный тег (без пароля), чтобы открыть вкладку «Друзья», «Играть вместе» и мульти-привязку.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="studio-btn studio-btn-jade"
+                  style={{ padding: "8px 14px", fontSize: 12.5 }}
+                  onClick={() => resolveAccountInDb(activeAccount)}
+                >
+                  <Link2 size={14} />
+                  Подключить к БД
+                </button>
+              </div>
+            )}
+          </SpotlightCard>
+        )}
+
         <div
           style={{
             display: "grid",
@@ -1049,6 +1327,24 @@ export function AccountsPage({
           })}
         </div>
       </div>
+      <FirstTimeTagModal
+        open={Boolean(pendingTagPrompt)}
+        providerLabel={pendingTagPrompt?.providerLabel || ""}
+        suggestedTag={pendingTagPrompt?.suggestedTag || ""}
+        onSkip={() => setPendingTagPrompt(null)}
+        onSubmitTag={async (tag) => {
+          if (!pendingTagPrompt) return;
+          const dto = await api.cloudOAuthComplete(pendingTagPrompt.accountId, tag);
+          onAccountsMutated({
+            config: dto.config,
+            avatar_data_urls: dto.avatar_data_urls,
+            skin_data_urls: dto.skin_data_urls,
+          });
+          setLinkedAccounts(dto.linked_accounts);
+          setPendingTagPrompt(null);
+          onToast(`Уникальный тег @${tag} сохранён — доступ в друзья и мультиплеер открыт!`);
+        }}
+      />
     </div>
   );
 }

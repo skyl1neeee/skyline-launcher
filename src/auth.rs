@@ -69,6 +69,9 @@ pub fn create_offline_account(username: &str) -> Result<Account, String> {
         skin_path: None,
         skin_variant: None,
         remote_user_id: None,
+        cloud_username: None,
+        cloud_access_token: None,
+        cloud_refresh_token: None,
         created_at: Utc::now().to_rfc3339(),
     })
 }
@@ -219,6 +222,9 @@ pub async fn ely_authenticate(
         skin_path: None,
         skin_variant: None,
         remote_user_id: None,
+        cloud_username: None,
+        cloud_access_token: None,
+        cloud_refresh_token: None,
         created_at: Utc::now().to_rfc3339(),
     })
 }
@@ -708,6 +714,9 @@ pub async fn ms_exchange_auth_code(
         skin_path: skin.as_ref().map(|s| s.0.clone()),
         skin_variant: skin.map(|s| s.1),
         remote_user_id: None,
+        cloud_username: None,
+        cloud_access_token: None,
+        cloud_refresh_token: None,
         created_at: Utc::now().to_rfc3339(),
     })
 }

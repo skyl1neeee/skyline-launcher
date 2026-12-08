@@ -25,11 +25,87 @@ interface FriendshipRow {
   updated_at: string;
 }
 
+interface LobbyRow {
+  user_id: string;
+  status: string;
+  room_name: string;
+  room_code: string | null;
+  mc_version: string | null;
+  engine: string | null;
+  loader: string | null;
+  players_count: number;
+  max_players: number;
+  updated_at: string;
+}
+
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+function computeEffectiveStatus(lobby?: LobbyRow): {
+  status: string;
+  room_name: string | null;
+  room_code: string | null;
+  mc_version: string | null;
+  engine: string | null;
+  loader: string | null;
+  players_count: number;
+  max_players: number;
+} {
+  if (!lobby) {
+    return {
+      status: "offline",
+      room_name: null,
+      room_code: null,
+      mc_version: null,
+      engine: null,
+      loader: null,
+      players_count: 0,
+      max_players: 0,
+    };
+  }
+
+  const ageMs = Date.now() - Date.parse(lobby.updated_at || "");
+  if (lobby.status === "hosting" && lobby.room_code && ageMs <= 4 * 60 * 60 * 1000) {
+    return {
+      status: "hosting",
+      room_name: lobby.room_name || null,
+      room_code: lobby.room_code,
+      mc_version: lobby.mc_version,
+      engine: lobby.engine,
+      loader: lobby.loader,
+      players_count: lobby.players_count ?? 1,
+      max_players: lobby.max_players ?? 20,
+    };
+  }
+  if (
+    (lobby.status === "online" || lobby.status === "playing") &&
+    ageMs <= 5 * 60 * 1000
+  ) {
+    return {
+      status: lobby.status,
+      room_name: null,
+      room_code: null,
+      mc_version: lobby.mc_version,
+      engine: lobby.engine,
+      loader: lobby.loader,
+      players_count: 1,
+      max_players: 0,
+    };
+  }
+  return {
+    status: "offline",
+    room_name: null,
+    room_code: null,
+    mc_version: null,
+    engine: null,
+    loader: null,
+    players_count: 0,
+    max_players: 0,
+  };
 }
 
 async function fetchFriendLists(admin: ReturnType<typeof createClient>, meId: string) {
@@ -52,16 +128,28 @@ async function fetchFriendLists(admin: ReturnType<typeof createClient>, meId: st
   );
 
   const profileMap = new Map<string, ProfileRow>();
+  const lobbyMap = new Map<string, LobbyRow>();
   if (peerIds.length > 0) {
-    const { data: profs, error: profErr } = await admin
-      .from("launcher_profiles")
-      .select("id, username, mc_uuid, avatar_url")
-      .in("id", peerIds);
+    const [{ data: profs, error: profErr }, { data: lobbies }] = await Promise.all([
+      admin
+        .from("launcher_profiles")
+        .select("id, username, mc_uuid, avatar_url")
+        .in("id", peerIds),
+      admin
+        .from("active_lobbies")
+        .select(
+          "user_id, status, room_name, room_code, mc_version, engine, loader, players_count, max_players, updated_at"
+        )
+        .in("user_id", peerIds),
+    ]);
     if (profErr) {
       throw new Error(`Ошибка чтения профилей друзей: ${profErr.message}`);
     }
     for (const p of (profs ?? []) as ProfileRow[]) {
       profileMap.set(p.id, p);
+    }
+    for (const l of (lobbies ?? []) as LobbyRow[]) {
+      lobbyMap.set(l.user_id, l);
     }
   }
 
@@ -75,6 +163,20 @@ async function fetchFriendLists(admin: ReturnType<typeof createClient>, meId: st
     const prof = profileMap.get(peerId);
     if (!prof) continue;
 
+    const live =
+      r.status === "accepted"
+        ? computeEffectiveStatus(lobbyMap.get(peerId))
+        : {
+            status: "offline",
+            room_name: null,
+            room_code: r.room_code,
+            mc_version: null,
+            engine: null,
+            loader: null,
+            players_count: 0,
+            max_players: 0,
+          };
+
     const dto = {
       friendship_id: r.id,
       user_id: prof.id,
@@ -82,7 +184,14 @@ async function fetchFriendLists(admin: ReturnType<typeof createClient>, meId: st
       mc_uuid: prof.mc_uuid,
       avatar_url: prof.avatar_url,
       note: r.note || "",
-      room_code: r.room_code,
+      room_code: live.room_code ?? r.room_code,
+      status: live.status,
+      room_name: live.room_name,
+      mc_version: live.mc_version,
+      engine: live.engine,
+      loader: live.loader,
+      players_count: live.players_count,
+      max_players: live.max_players,
       created_at: r.created_at,
       updated_at: r.updated_at,
     };
@@ -118,7 +227,7 @@ Deno.serve(async (req: Request) => {
   const authHeader = req.headers.get("authorization") ?? "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   if (!token) {
-    return jsonResp({ ok: false, error: "Войдите в аккаунт Skyline Cloud." }, 401);
+    return jsonResp({ ok: false, error: "Войдите в единый профиль БД." }, 401);
   }
 
   const admin = createClient(supabaseUrl, serviceKey, {
@@ -128,7 +237,7 @@ Deno.serve(async (req: Request) => {
   const { data: userData, error: userErr } = await admin.auth.getUser(token);
   if (userErr || !userData?.user) {
     return jsonResp(
-      { ok: false, error: "Сессия истекла, войдите в Skyline Cloud снова." },
+      { ok: false, error: "Сессия истекла, войдите в аккаунт снова." },
       401
     );
   }
@@ -148,23 +257,25 @@ Deno.serve(async (req: Request) => {
       if (!targetName) {
         return jsonResp({ ok: false, error: "Введите ник игрока." }, 400);
       }
-      const { data: target } = await admin
+      const { data: matches } = await admin
         .from("launcher_profiles")
         .select("id, username, mc_uuid, avatar_url")
-        .ilike("username", targetName)
-        .maybeSingle();
+        .ilike("username", `%${targetName}%`)
+        .neq("id", meId)
+        .order("username", { ascending: true })
+        .limit(12);
 
-      if (!target) {
-        return jsonResp({
-          ok: true,
-          exists: false,
-          profile: null,
-        });
-      }
+      const rows = (matches ?? []) as ProfileRow[];
+      const exact = rows.find(
+        (r) => r.username.toLowerCase() === targetName.toLowerCase()
+      );
+      const primary = exact ?? rows[0] ?? null;
+
       return jsonResp({
         ok: true,
-        exists: true,
-        profile: target,
+        exists: primary !== null,
+        profile: primary,
+        profiles: rows,
       });
     }
 
@@ -178,17 +289,24 @@ Deno.serve(async (req: Request) => {
         return jsonResp({ ok: false, error: "Введите ник игрока." }, 400);
       }
 
-      const { data: target } = await admin
-        .from("launcher_profiles")
-        .select("id, username")
-        .ilike("username", targetName)
-        .maybeSingle();
+      const [{ data: target }, { data: meProf }] = await Promise.all([
+        admin
+          .from("launcher_profiles")
+          .select("id, username")
+          .ilike("username", targetName)
+          .maybeSingle(),
+        admin
+          .from("launcher_profiles")
+          .select("id, username")
+          .eq("id", meId)
+          .maybeSingle(),
+      ]);
 
       if (!target) {
         return jsonResp(
           {
             ok: false,
-            error: `Игрок «${targetName}» не найден в базе данных Skyline Cloud. Он должен сначала зарегистрироваться.`,
+            error: `Игрок «${targetName}» не найден в базе данных. Он должен сначала войти в лаунчер.`,
           },
           404
         );
@@ -210,6 +328,7 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
       let message = `Запрос дружбы отправлен игроку «${target.username}»!`;
+      let notifKind: "friend_request" | "friend_accepted" = "friend_request";
 
       if (existing) {
         if (existing.status === "accepted") {
@@ -239,6 +358,7 @@ Deno.serve(async (req: Request) => {
             return jsonResp({ ok: false, error: accErr.message }, 400);
           }
           message = `У вас уже была входящая заявка от «${target.username}» — дружба подтверждена!`;
+          notifKind = "friend_accepted";
         } else {
           const { error: updErr } = await admin
             .from("friendships")
@@ -268,6 +388,22 @@ Deno.serve(async (req: Request) => {
         }
       }
 
+      const senderName = meProf?.username ?? "Игрок";
+      await admin.from("friend_notifications").insert({
+        recipient_id: target.id,
+        sender_id: meId,
+        sender_username: senderName,
+        kind: notifKind,
+        title:
+          notifKind === "friend_accepted"
+            ? `${senderName} принял(а) заявку`
+            : `Новая заявка в друзья`,
+        message:
+          notifKind === "friend_accepted"
+            ? `Вы теперь друзья с ${senderName}`
+            : `${senderName} хочет добавить вас в друзья`,
+      });
+
       const lists = await fetchFriendLists(admin, meId);
       return jsonResp({ ok: true, message, ...lists });
     }
@@ -281,7 +417,7 @@ Deno.serve(async (req: Request) => {
 
       const { data: row } = await admin
         .from("friendships")
-        .select("id, addressee_id, status")
+        .select("id, requester_id, addressee_id, status")
         .eq("id", friendshipId)
         .maybeSingle();
 
@@ -306,6 +442,20 @@ Deno.serve(async (req: Request) => {
         if (updErr) {
           return jsonResp({ ok: false, error: updErr.message }, 400);
         }
+        const { data: meProf } = await admin
+          .from("launcher_profiles")
+          .select("username")
+          .eq("id", meId)
+          .maybeSingle();
+        const senderName = meProf?.username ?? "Игрок";
+        await admin.from("friend_notifications").insert({
+          recipient_id: row.requester_id,
+          sender_id: meId,
+          sender_username: senderName,
+          kind: "friend_accepted",
+          title: `${senderName} теперь в друзьях`,
+          message: `${senderName} принял(а) вашу заявку в друзья`,
+        });
       } else {
         const { error: delErr } = await admin
           .from("friendships")
@@ -353,6 +503,120 @@ Deno.serve(async (req: Request) => {
 
       const lists = await fetchFriendLists(admin, meId);
       return jsonResp({ ok: true, message: "Удалено.", ...lists });
+    }
+
+    if (action === "set_lobby_status") {
+      const status = String(body.status ?? "online").trim();
+      if (!["online", "hosting", "playing", "offline"].includes(status)) {
+        return jsonResp({ ok: false, error: "Недопустимый статус лобби." }, 400);
+      }
+
+      const roomName = String(body.room_name ?? "").trim().slice(0, 80);
+      const roomCodeRaw = typeof body.room_code === "string" ? body.room_code.trim() : "";
+      const roomCode = roomCodeRaw ? roomCodeRaw.slice(0, 1024) : null;
+      const mcVersion = typeof body.mc_version === "string" ? body.mc_version.trim() : null;
+      const engine = typeof body.engine === "string" ? body.engine.trim() : "Java";
+      const loader = typeof body.loader === "string" ? body.loader.trim() : "Vanilla";
+      const playersCount = Number(body.players_count ?? 1) || 1;
+      const maxPlayers = Number(body.max_players ?? 20) || 20;
+
+      const { data: prevLobby } = await admin
+        .from("active_lobbies")
+        .select("status, room_code, updated_at")
+        .eq("user_id", meId)
+        .maybeSingle();
+
+      const nowIso = new Date().toISOString();
+      const { data: lobby, error: lobErr } = await admin
+        .from("active_lobbies")
+        .upsert(
+          {
+            user_id: meId,
+            status,
+            room_name: roomName,
+            room_code: status === "hosting" ? roomCode : null,
+            mc_version: mcVersion,
+            engine,
+            loader,
+            players_count: playersCount,
+            max_players: maxPlayers,
+            started_at: prevLobby?.status === "hosting" && status === "hosting" ? undefined : nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: "user_id" }
+        )
+        .select()
+        .single();
+
+      if (lobErr) {
+        return jsonResp({ ok: false, error: lobErr.message }, 400);
+      }
+
+      // Broadcast host notification to all accepted friends when starting a new hosting session
+      const shouldNotifyFriends =
+        status === "hosting" &&
+        Boolean(roomCode) &&
+        (prevLobby?.status !== "hosting" || prevLobby?.room_code !== roomCode);
+
+      if (shouldNotifyFriends && roomCode) {
+        const [{ data: meProf }, { data: friendRows }] = await Promise.all([
+          admin
+            .from("launcher_profiles")
+            .select("username")
+            .eq("id", meId)
+            .maybeSingle(),
+          admin
+            .from("friendships")
+            .select("requester_id, addressee_id")
+            .eq("status", "accepted")
+            .or(`requester_id.eq.${meId},addressee_id.eq.${meId}`),
+        ]);
+
+        const senderName = meProf?.username ?? "Друг";
+        const recipientIds = Array.from(
+          new Set(
+            (friendRows ?? []).map((r: { requester_id: string; addressee_id: string }) =>
+              r.requester_id === meId ? r.addressee_id : r.requester_id
+            )
+          )
+        );
+
+        if (recipientIds.length > 0) {
+          const verStr = mcVersion ? ` (${mcVersion})` : "";
+          const nameStr = roomName ? `«${roomName}»` : "свой мир";
+          const inserts = recipientIds.map((rid) => ({
+            recipient_id: rid,
+            sender_id: meId,
+            sender_username: senderName,
+            kind: "host_started",
+            title: `${senderName} запустил(а) игру`,
+            message: `Хостит ${nameStr}${verStr} — можно подключиться в 1 клик`,
+            room_code: roomCode,
+            mc_version: mcVersion,
+            engine,
+          }));
+          await admin.from("friend_notifications").insert(inserts);
+        }
+      }
+
+      return jsonResp({ ok: true, lobby });
+    }
+
+    if (action === "mark_notification_read") {
+      const notifId = String(body.notification_id ?? "").trim();
+      if (notifId) {
+        await admin
+          .from("friend_notifications")
+          .update({ read: true })
+          .eq("id", notifId)
+          .eq("recipient_id", meId);
+      } else {
+        await admin
+          .from("friend_notifications")
+          .update({ read: true })
+          .eq("recipient_id", meId);
+      }
+      return jsonResp({ ok: true });
     }
 
     return jsonResp({ ok: false, error: "Неизвестное действие." }, 400);

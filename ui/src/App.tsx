@@ -1,15 +1,18 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import { Gamepad2, Play, X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriRuntime } from "./api";
 import type {
   Account,
+  CloudFriendItem,
   CloudFriendsStateDto,
   CoopStateDto,
   DiscoveredBuild,
   DiscoveredMinecraftDto,
   DiscoveredVersion,
+  FriendNotificationItem,
   GameEngine,
   HorizonBuildInfo,
   InstalledMod,
@@ -38,11 +41,13 @@ import { HomePage } from "./pages/HomePage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { ModsPage } from "./pages/ModsPage";
 import { SkinsPage } from "./pages/SkinsPage";
+import { PlayTogetherPage } from "./pages/PlayTogetherPage";
 import { FriendsPage } from "./pages/FriendsPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { CustomizationPage, DEFAULT_THEME } from "./pages/CustomizationPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { useCloudRealtime } from "./hooks/useCloudRealtime";
 
 interface ToastMsg {
   id: number;
@@ -226,7 +231,10 @@ export function App() {
   } | null>(null);
 
   const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [hostInviteBanner, setHostInviteBanner] = useState<FriendNotificationItem | null>(null);
+  const [joiningHostBusy, setJoiningHostBusy] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const inviteTimerRef = useRef<number | null>(null);
   const themeSaveTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, isError = false) => {
@@ -368,8 +376,15 @@ export function App() {
       .catch(() => setInstalledMods([]));
   }, [activeInstance?.id]);
 
+  const activeHasCloudSession = Boolean(
+    activeAccount &&
+      activeAccount.remote_user_id &&
+      (activeAccount.kind === "SkylineCloud" || activeAccount.cloud_access_token)
+  );
+  const isDbAuthenticated = activeHasCloudSession && !cloudFriends.requires_cloud_auth;
+
   const refreshCloudFriends = useCallback(async () => {
-    if (!activeAccount || activeAccount.kind !== "SkylineCloud") {
+    if (!activeHasCloudSession) {
       setCloudFriends({
         requires_cloud_auth: true,
         cloud_username: null,
@@ -386,18 +401,98 @@ export function App() {
     } catch {
       // Keep current snapshot on transient offline error
     }
-  }, [activeAccount?.id, activeAccount?.kind]);
+  }, [activeHasCloudSession, activeAccount?.id, activeAccount?.remote_user_id]);
 
   useEffect(() => {
     refreshCloudFriends();
-    if (!activeAccount || activeAccount.kind !== "SkylineCloud") {
+    if (!activeHasCloudSession) {
       return;
     }
     const timer = window.setInterval(() => {
       refreshCloudFriends();
-    }, 15000);
+    }, 30000);
     return () => window.clearInterval(timer);
-  }, [refreshCloudFriends, activeAccount?.id, activeAccount?.kind, activeTab]);
+  }, [refreshCloudFriends, activeHasCloudSession, activeTab]);
+
+  useEffect(() => {
+    if (!isDbAuthenticated && activeTab === "play_together") {
+      setActiveTab("home");
+    }
+  }, [isDbAuthenticated, activeTab]);
+
+  useCloudRealtime({
+    enabled: isDbAuthenticated,
+    isHosting: serverState.active || coopState.host.active,
+    hostingInfo: {
+      roomName: serverState.active
+        ? serverState.room_name || "Сервер Skyline"
+        : coopState.host.room_code
+        ? "Мой мир Skyline"
+        : "",
+      roomCode: coopState.host.room_code,
+      mcVersion: serverState.active
+        ? serverState.mc_version
+        : activeInstance?.mc_version ?? null,
+      engine: serverState.active
+        ? serverState.engine
+        : activeInstance?.engine ?? null,
+      loader: activeInstance?.loader ?? null,
+    },
+    onRefreshFriends: refreshCloudFriends,
+    onNotification: useCallback(
+      (notif: FriendNotificationItem) => {
+        if (notif.kind === "host_started" && notif.room_code) {
+          setHostInviteBanner(notif);
+          if (inviteTimerRef.current) window.clearTimeout(inviteTimerRef.current);
+          inviteTimerRef.current = window.setTimeout(() => {
+            setHostInviteBanner((cur) => (cur?.id === notif.id ? null : cur));
+          }, 26000);
+
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+            try {
+              new Notification(notif.title, { body: notif.message });
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          showToast(`${notif.title}: ${notif.message}`);
+        }
+      },
+      [showToast]
+    ),
+  });
+
+  const handleJoinRoomCodeAndLaunch = async (
+    roomCode: string,
+    friendName?: string,
+    preferredMcVersion?: string | null,
+    preferredEngine?: string | null
+  ) => {
+    if (!roomCode) return;
+    setJoiningHostBusy(true);
+    try {
+      const targetInstance =
+        config?.instances.find(
+          (i) =>
+            (!preferredMcVersion || i.mc_version === preferredMcVersion) &&
+            (!preferredEngine || i.engine === preferredEngine)
+        ) || activeInstance;
+      const join = await api.coopStartJoin(roomCode, 25566);
+      setCoopState((prev) => ({ ...prev, join }));
+      showToast(
+        `Подключение к ${friendName || join.host_nick} поднято — запускаем игру!`
+      );
+      await handleLaunch(
+        targetInstance?.id,
+        join.local_connect_addr || "127.0.0.1:25566"
+      );
+    } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      setJoiningHostBusy(false);
+    }
+  };
 
   const handleThemeChange = (nextTheme: ThemeSettings) => {
     setConfig((prev) => (prev ? { ...prev, theme: nextTheme } : prev));
@@ -725,12 +820,14 @@ export function App() {
             activeTab={activeTab}
             onSelectTab={setActiveTab}
             activeAccount={activeAccount}
+            isDbAuthenticated={isDbAuthenticated}
             avatarDataUrls={avatarDataUrls}
             skinDataUrls={skinDataUrls}
             modsCount={installedMods.filter((m) => m.enabled).length}
             friendsOnlineCount={
-              (coopState.host.active ? coopState.host.active_peers : 0) +
-              cloudFriends.incoming.length
+              cloudFriends.friends.filter(
+                (f) => f.status === "hosting" || f.status === "online" || f.status === "playing"
+              ).length + cloudFriends.incoming.length
             }
             isLaunching={isLaunching}
           />
@@ -852,10 +949,8 @@ export function App() {
                     />
                   )}
 
-                  {activeTab === "friends" && (
-                    <FriendsPage
-                      cloudFriends={cloudFriends}
-                      favoriteFriendIds={config.favorite_friend_ids || []}
+                  {activeTab === "play_together" && isDbAuthenticated && (
+                    <PlayTogetherPage
                       coopState={coopState}
                       serverState={serverState}
                       instances={config.instances}
@@ -864,30 +959,6 @@ export function App() {
                       isLaunching={isLaunching}
                       onCoopChange={setCoopState}
                       onServerChange={setServerState}
-                      onRefreshFriends={refreshCloudFriends}
-                      onLookupPlayer={async (username) => {
-                        return await api.cloudFriendsLookup(username);
-                      }}
-                      onSendFriendRequest={async (nick, note, code) => {
-                        const res = await api.cloudFriendSend(nick, note, code);
-                        setCloudFriends(res);
-                        showToast(res.message || `Запрос дружбы отправлен игроку «${nick}»`);
-                      }}
-                      onRespondFriendRequest={async (friendshipId, accept) => {
-                        const res = await api.cloudFriendRespond(friendshipId, accept);
-                        setCloudFriends(res);
-                        showToast(
-                          res.message || (accept ? "Заявка принята!" : "Заявка отклонена")
-                        );
-                      }}
-                      onRemoveFriend={async (friendshipId) => {
-                        const res = await api.cloudFriendRemove(friendshipId);
-                        setCloudFriends(res);
-                        showToast(res.message || "Удалено");
-                      }}
-                      onToggleFavorite={async (userId) => {
-                        setConfig(await api.toggleFriendFavorite(userId));
-                      }}
                       onLaunchToServer={async (addr, instanceId) => {
                         await handleLaunch(instanceId, addr);
                       }}
@@ -911,6 +982,51 @@ export function App() {
                           nextCfg.instances[nextCfg.instances.length - 1];
                         showToast(`Создан профиль «${created?.name || name}»!`);
                         return created?.id || null;
+                      }}
+                      onNotify={(m, isErr) => showToast(m, Boolean(isErr))}
+                    />
+                  )}
+
+                  {activeTab === "friends" && (
+                    <FriendsPage
+                      cloudFriends={cloudFriends}
+                      favoriteFriendIds={config.favorite_friend_ids || []}
+                      joiningBusy={joiningHostBusy || isLaunching}
+                      onRefreshFriends={refreshCloudFriends}
+                      onSearchPlayers={async (query) => {
+                        return await api.cloudFriendsSearch(query);
+                      }}
+                      onSendFriendRequest={async (nick) => {
+                        const res = await api.cloudFriendSend(nick, "", null);
+                        setCloudFriends(res);
+                        showToast(res.message || `Запрос дружбы отправлен игроку «${nick}»`);
+                      }}
+                      onRespondFriendRequest={async (friendshipId, accept) => {
+                        const res = await api.cloudFriendRespond(friendshipId, accept);
+                        setCloudFriends(res);
+                        showToast(
+                          res.message || (accept ? "Заявка принята!" : "Заявка отклонена")
+                        );
+                      }}
+                      onRemoveFriend={async (friendshipId) => {
+                        const res = await api.cloudFriendRemove(friendshipId);
+                        setCloudFriends(res);
+                        showToast(res.message || "Удалено");
+                      }}
+                      onToggleFavorite={async (userId) => {
+                        setConfig(await api.toggleFriendFavorite(userId));
+                      }}
+                      onJoinFriendHost={async (friend: CloudFriendItem) => {
+                        if (!friend.room_code) {
+                          showToast("Друг сейчас не хостит открытую сессию", true);
+                          return;
+                        }
+                        await handleJoinRoomCodeAndLaunch(
+                          friend.room_code,
+                          friend.username,
+                          friend.mc_version,
+                          friend.engine
+                        );
                       }}
                       onGoAccounts={() => setActiveTab("accounts")}
                       onNotify={(m, isErr) => showToast(m, Boolean(isErr))}
@@ -949,12 +1065,19 @@ export function App() {
                           setAvatarDataUrls(res.avatar_data_urls);
                           if (res.skin_data_urls) setSkinDataUrls(res.skin_data_urls);
                           showToast(`Создан оффлайн-аккаунт «${nick.trim()}»`);
+                          return (
+                            res.config.accounts.find(
+                              (a) => a.id === res.config.selected_account_id
+                            ) || null
+                          );
                         } catch (e) {
                           showToast(String(e), true);
+                          return null;
                         }
                       }}
                       onLoginEly={async (login, pass, totp) => {
                         const res = await api.loginEly(login, pass, totp);
+                        let acc: Account | null = null;
                         if (res.ok && res.config) {
                           setConfig(res.config);
                           if (res.avatar_data_urls) {
@@ -963,12 +1086,17 @@ export function App() {
                           if (res.skin_data_urls) {
                             setSkinDataUrls(res.skin_data_urls);
                           }
+                          acc =
+                            res.config.accounts.find(
+                              (a) => a.id === res.config?.selected_account_id
+                            ) || null;
                           showToast("Успешный вход через Ely.by!");
                         }
                         return {
                           ok: res.ok,
                           needsTwoFactor: res.needs_two_factor,
                           error: res.error,
+                          account: acc,
                         };
                       }}
                       onSelectAccount={async (id) => {
@@ -1145,6 +1273,103 @@ export function App() {
               </span>
             )}
           </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* Push / In-App Host Invite Notification Banner */}
+      <AnimatePresence>
+        {hostInviteBanner && (
+          <motion.div
+            key={`invite-${hostInviteBanner.id}`}
+            initial={{ opacity: 0, x: 30, scale: 0.96 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
+            exit={{ opacity: 0, x: 24, scale: 0.96 }}
+            transition={{ type: "spring", stiffness: 360, damping: 28 }}
+            className="glass-panel"
+            style={{
+              position: "fixed",
+              right: 22,
+              top: 62,
+              zIndex: 320,
+              width: 350,
+              padding: "14px 16px",
+              borderRadius: 16,
+              background: "rgba(16, 21, 31, 0.96)",
+              borderColor: "rgba(52, 211, 153, 0.45)",
+              boxShadow: "0 18px 44px rgba(0, 0, 0, 0.55)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                <div
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: 10,
+                    background: "rgba(52, 211, 153, 0.14)",
+                    border: "1px solid rgba(52, 211, 153, 0.34)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "#34D399",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Gamepad2 size={16} />
+                </div>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, color: "#F1F5F9" }}>
+                    {hostInviteBanner.title}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 1 }}>
+                    {hostInviteBanner.message}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHostInviteBanner(null)}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "var(--text-muted)",
+                  cursor: "pointer",
+                  padding: 2,
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {hostInviteBanner.room_code && (
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  disabled={joiningHostBusy || isLaunching}
+                  className="studio-btn studio-btn-jade"
+                  style={{ flex: 1, padding: "8px 12px", fontSize: 12.5 }}
+                  onClick={() => {
+                    const b = hostInviteBanner;
+                    setHostInviteBanner(null);
+                    if (b.room_code) {
+                      handleJoinRoomCodeAndLaunch(
+                        b.room_code,
+                        b.sender_username,
+                        b.mc_version,
+                        b.engine
+                      );
+                    }
+                  }}
+                >
+                  <Play size={13} fill="currentColor" />
+                  Быстро подключиться
+                </button>
+              </div>
+            )}
+          </motion.div>
         )}
       </AnimatePresence>
 

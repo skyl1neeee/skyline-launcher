@@ -25,13 +25,18 @@ import type {
   InstalledMod,
   JavaInstallation,
   LauncherConfig,
+  LinkedAccountDto,
+  LobbyStatusRequest,
   LocalServerStatus,
   McVersionEntry,
   ModLoader,
   ModUpdateInfo,
   ModrinthSearchResponse,
   ModrinthVersion,
+  OAuthCompleteDto,
+  OAuthResolveDto,
   PickedBackgroundDto,
+  RealtimeSessionDto,
   ServerAndCoopDto,
   SkinCatalogPage,
   ThemeSettings,
@@ -1042,15 +1047,46 @@ export const api = {
     const active = store.config.accounts.find(
       (a) => a.id === store.config.selected_account_id
     );
+    const connected = Boolean(
+      active &&
+        active.remote_user_id &&
+        (active.kind === "SkylineCloud" || active.cloud_access_token)
+    );
     return {
-      requires_cloud_auth: active?.kind !== "SkylineCloud",
-      cloud_username: active?.kind === "SkylineCloud" ? active.username : null,
+      requires_cloud_auth: !connected,
+      cloud_username: connected
+        ? active?.cloud_username || active?.username || null
+        : null,
       friends: [],
       incoming: [],
       outgoing: [],
       message: null,
     };
   },
+  cloudOAuthResolve: (accountId: string) =>
+    invoke<OAuthResolveDto>("cloud_oauth_resolve_cmd", { accountId }),
+  cloudOAuthComplete: (accountId: string, nickname: string) =>
+    invoke<OAuthCompleteDto>("cloud_oauth_complete_cmd", { accountId, nickname }),
+  cloudListLinked: () =>
+    isTauriRuntime()
+      ? invoke<LinkedAccountDto[]>("cloud_list_linked_cmd")
+      : Promise.resolve([]),
+  cloudLinkAccount: (targetAccountId: string) =>
+    invoke<OAuthCompleteDto>("cloud_link_account_cmd", { targetAccountId }),
+  cloudUnlinkAccount: (provider: string, providerAccountId: string) =>
+    invoke<OAuthCompleteDto>("cloud_unlink_account_cmd", { provider, providerAccountId }),
+  cloudFriendsSearch: (query: string) =>
+    isTauriRuntime()
+      ? invoke<CloudLookupProfile[]>("cloud_friends_search_cmd", { query })
+      : Promise.resolve([]),
+  cloudSetLobbyStatus: (payload: LobbyStatusRequest) =>
+    isTauriRuntime()
+      ? invoke<void>("cloud_set_lobby_status_cmd", { payload })
+      : Promise.resolve(),
+  cloudGetRealtimeSession: () =>
+    isTauriRuntime()
+      ? invoke<RealtimeSessionDto | null>("cloud_get_realtime_session_cmd")
+      : Promise.resolve(null),
   cloudFriendsLookup: (username: string) =>
     isTauriRuntime()
       ? invoke<CloudLookupProfile | null>("cloud_friends_lookup", { username })

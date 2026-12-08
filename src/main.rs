@@ -29,14 +29,20 @@ use auth::{
     create_offline_account, ely_authenticate, ely_invalidate, ely_validate_or_refresh, AuthError,
 };
 use cloud_auth::{
+    account_cloud_jwt, account_cloud_tag, account_has_cloud_session,
     clear_account_avatar as cloud_clear_avatar, cloud_friends_list as supa_friends_list,
-    cloud_friends_lookup as supa_friends_lookup,
-    cloud_friends_remove as supa_friends_remove,
+    cloud_friends_lookup as supa_friends_lookup, cloud_friends_remove as supa_friends_remove,
     cloud_friends_respond_request as supa_friends_respond,
-    cloud_friends_send_request as supa_friends_send, cloud_login as supa_login,
+    cloud_friends_search as supa_friends_search,
+    cloud_friends_send_request as supa_friends_send, cloud_link_provider as supa_link_provider,
+    cloud_list_linked as supa_list_linked, cloud_login as supa_login,
+    cloud_oauth_complete as supa_oauth_complete, cloud_oauth_resolve as supa_oauth_resolve,
     cloud_refresh_session as supa_refresh, cloud_register as supa_register,
-    collect_avatar_data_urls, set_account_avatar as cloud_set_avatar, CloudFriendItem,
-    CloudFriendsDto, CloudLookupProfile,
+    cloud_set_lobby_status as supa_set_lobby_status,
+    cloud_unlink_provider as supa_unlink_provider, collect_avatar_data_urls,
+    provider_key_for_account, set_account_avatar as cloud_set_avatar, CloudFriendItem,
+    CloudFriendsDto, CloudLookupProfile, LinkedAccountDto, LobbyStatusPayload,
+    RealtimeSessionDto, SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL,
 };
 use config::{
     create_instance_record, instance_dir, instance_mods_dir, load_config, open_in_explorer,
@@ -480,6 +486,10 @@ async fn login_ely(
                 .find(|a| a.kind == AccountKind::ElyBy && a.uuid == acc.uuid)
             {
                 acc.avatar_path = prev.avatar_path.clone();
+                acc.remote_user_id = prev.remote_user_id.clone();
+                acc.cloud_username = prev.cloud_username.clone();
+                acc.cloud_access_token = prev.cloud_access_token.clone();
+                acc.cloud_refresh_token = prev.cloud_refresh_token.clone();
                 if acc.skin_path.is_none() {
                     acc.skin_path = prev.skin_path.clone();
                     acc.skin_variant = prev.skin_variant.clone();
@@ -923,6 +933,10 @@ async fn ms_interactive_login(
         .find(|a| a.kind == AccountKind::Microsoft && a.uuid == acc.uuid)
     {
         acc.avatar_path = prev.avatar_path.clone();
+        acc.remote_user_id = prev.remote_user_id.clone();
+        acc.cloud_username = prev.cloud_username.clone();
+        acc.cloud_access_token = prev.cloud_access_token.clone();
+        acc.cloud_refresh_token = prev.cloud_refresh_token.clone();
         if acc.skin_path.is_none() {
             acc.skin_path = prev.skin_path.clone();
             acc.skin_variant = prev.skin_variant.clone();
@@ -2066,7 +2080,7 @@ fn active_cloud_account_for_friends(cfg: &LauncherConfig) -> Option<Account> {
         .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
         .or_else(|| cfg.accounts.first());
     selected
-        .filter(|a| a.kind == AccountKind::SkylineCloud)
+        .filter(|a| account_has_cloud_session(a))
         .cloned()
 }
 
@@ -2076,12 +2090,429 @@ fn persist_refreshed_account(
     updated: &Account,
 ) {
     if let Ok(mut cfg) = state.config.lock() {
-        if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
-            *slot = updated.clone();
-            let _ = save_config(&cfg);
+        let uid = updated.remote_user_id.clone();
+        for slot in &mut cfg.accounts {
+            if slot.id == updated.id {
+                *slot = updated.clone();
+            } else if uid.is_some() && slot.remote_user_id == uid {
+                slot.cloud_username = updated.cloud_username.clone();
+                slot.cloud_access_token = updated.cloud_access_token.clone();
+                slot.cloud_refresh_token = updated.cloud_refresh_token.clone();
+            }
         }
+        let _ = save_config(&cfg);
     }
     let _ = app.emit("account-updated", updated);
+}
+
+#[derive(Serialize)]
+struct OAuthResolveCmdDto {
+    needs_nickname: bool,
+    suggested_username: Option<String>,
+    config: Option<LauncherConfig>,
+    avatar_data_urls: Option<HashMap<String, String>>,
+    skin_data_urls: Option<HashMap<String, String>>,
+    linked_accounts: Vec<LinkedAccountDto>,
+}
+
+#[derive(Serialize)]
+struct OAuthCompleteCmdDto {
+    config: LauncherConfig,
+    avatar_data_urls: HashMap<String, String>,
+    skin_data_urls: HashMap<String, String>,
+    linked_accounts: Vec<LinkedAccountDto>,
+}
+
+fn apply_cloud_identity_to_account(
+    slot: &mut Account,
+    user_id: String,
+    username: String,
+    access_token: String,
+    refresh_token: String,
+    avatar_url: Option<String>,
+) {
+    slot.remote_user_id = Some(user_id);
+    slot.cloud_username = Some(username.clone());
+    slot.cloud_access_token = Some(access_token.clone());
+    slot.cloud_refresh_token = Some(refresh_token.clone());
+    if slot.kind == AccountKind::SkylineCloud {
+        slot.username = username;
+        slot.access_token = Some(access_token);
+        slot.client_token = Some(refresh_token);
+    }
+    if slot.avatar_url.is_none() {
+        slot.avatar_url = avatar_url;
+    }
+}
+
+#[tauri::command]
+async fn cloud_oauth_resolve_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<OAuthResolveCmdDto, String> {
+    let (client, target) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let acc = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), acc)
+    };
+
+    let resolved = supa_oauth_resolve(&client, &target).await?;
+    if resolved.needs_nickname {
+        return Ok(OAuthResolveCmdDto {
+            needs_nickname: true,
+            suggested_username: resolved.suggested_username,
+            config: None,
+            avatar_data_urls: None,
+            skin_data_urls: None,
+            linked_accounts: Vec::new(),
+        });
+    }
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let user_id = resolved
+        .user_id
+        .ok_or_else(|| "Сервер не вернул user_id.".to_string())?;
+    let username = resolved
+        .username
+        .ok_or_else(|| "Сервер не вернул username.".to_string())?;
+    let access_token = resolved
+        .access_token
+        .ok_or_else(|| "Сервер не вернул access_token.".to_string())?;
+    let refresh_token = resolved
+        .refresh_token
+        .ok_or_else(|| "Сервер не вернул refresh_token.".to_string())?;
+
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        apply_cloud_identity_to_account(
+            slot,
+            user_id.clone(),
+            username.clone(),
+            access_token.clone(),
+            refresh_token.clone(),
+            resolved.avatar_url.clone(),
+        );
+    }
+    save_config(&cfg)?;
+    let mut mut_dto = accounts_mutation_dto(&cfg);
+    Ok(OAuthResolveCmdDto {
+        needs_nickname: false,
+        suggested_username: None,
+        config: Some(mut_dto.config),
+        avatar_data_urls: Some(std::mem::take(&mut mut_dto.avatar_data_urls)),
+        skin_data_urls: Some(std::mem::take(&mut mut_dto.skin_data_urls)),
+        linked_accounts: resolved.linked_accounts,
+    })
+}
+
+#[tauri::command]
+async fn cloud_oauth_complete_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+    nickname: String,
+) -> Result<OAuthCompleteCmdDto, String> {
+    let (client, target) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let acc = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Аккаунт не найден.".to_string())?;
+        (state.http.clone(), acc)
+    };
+
+    let resolved = supa_oauth_complete(&client, &target, &nickname).await?;
+    let user_id = resolved
+        .user_id
+        .ok_or_else(|| "Сервер не вернул user_id.".to_string())?;
+    let username = resolved
+        .username
+        .ok_or_else(|| "Сервер не вернул username.".to_string())?;
+    let access_token = resolved
+        .access_token
+        .ok_or_else(|| "Сервер не вернул access_token.".to_string())?;
+    let refresh_token = resolved
+        .refresh_token
+        .ok_or_else(|| "Сервер не вернул refresh_token.".to_string())?;
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        apply_cloud_identity_to_account(
+            slot,
+            user_id,
+            username,
+            access_token,
+            refresh_token,
+            resolved.avatar_url,
+        );
+    }
+    save_config(&cfg)?;
+    let dto = accounts_mutation_dto(&cfg);
+    Ok(OAuthCompleteCmdDto {
+        config: dto.config,
+        avatar_data_urls: dto.avatar_data_urls,
+        skin_data_urls: dto.skin_data_urls,
+        linked_accounts: resolved.linked_accounts,
+    })
+}
+
+#[tauri::command]
+async fn cloud_list_linked_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<LinkedAccountDto>, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let Some(mut acc) = acc_opt else {
+        return Ok(Vec::new());
+    };
+    let (list, refreshed) = supa_list_linked(&client, &data_dir, &mut acc).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+async fn cloud_link_account_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target_account_id: String,
+) -> Result<OAuthCompleteCmdDto, String> {
+    let (client, data_dir, primary_opt, target_acc) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let target = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == target_account_id)
+            .cloned()
+            .ok_or_else(|| "Привязываемый аккаунт не найден.".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+            target,
+        )
+    };
+    let mut primary = primary_opt.ok_or_else(|| {
+        "Сначала войдите в единый профиль БД (или задайте тег для активного аккаунта).".to_string()
+    })?;
+
+    let (linked_accounts, refreshed) =
+        supa_link_provider(&client, &data_dir, &mut primary, &target_acc).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &primary);
+    }
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    let uid = primary.remote_user_id.clone().unwrap_or_default();
+    let tag = account_cloud_tag(&primary);
+    let jwt = account_cloud_jwt(&primary).unwrap_or_default().to_string();
+    let rt = primary
+        .cloud_refresh_token
+        .clone()
+        .or_else(|| primary.client_token.clone())
+        .unwrap_or_default();
+
+    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == target_account_id) {
+        apply_cloud_identity_to_account(slot, uid, tag, jwt, rt, primary.avatar_url.clone());
+    }
+    save_config(&cfg)?;
+    let dto = accounts_mutation_dto(&cfg);
+    Ok(OAuthCompleteCmdDto {
+        config: dto.config,
+        avatar_data_urls: dto.avatar_data_urls,
+        skin_data_urls: dto.skin_data_urls,
+        linked_accounts,
+    })
+}
+
+#[tauri::command]
+async fn cloud_unlink_account_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    provider_account_id: String,
+) -> Result<OAuthCompleteCmdDto, String> {
+    let (client, data_dir, primary_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut primary = primary_opt
+        .ok_or_else(|| "Требуется авторизация в едином профиле БД.".to_string())?;
+
+    let (linked_accounts, refreshed) = supa_unlink_provider(
+        &client,
+        &data_dir,
+        &mut primary,
+        &provider,
+        &provider_account_id,
+    )
+    .await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &primary);
+    }
+
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Ошибка блокировки".to_string())?;
+    for slot in &mut cfg.accounts {
+        let (p, pid) = provider_key_for_account(slot);
+        if p == provider && pid == provider_account_id {
+            slot.remote_user_id = None;
+            slot.cloud_username = None;
+            slot.cloud_access_token = None;
+            slot.cloud_refresh_token = None;
+        }
+    }
+    save_config(&cfg)?;
+    let dto = accounts_mutation_dto(&cfg);
+    Ok(OAuthCompleteCmdDto {
+        config: dto.config,
+        avatar_data_urls: dto.avatar_data_urls,
+        skin_data_urls: dto.skin_data_urls,
+        linked_accounts,
+    })
+}
+
+#[tauri::command]
+async fn cloud_get_realtime_session_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<RealtimeSessionDto>, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let Some(mut acc) = acc_opt else {
+        return Ok(None);
+    };
+    if let Ok(refreshed_acc) = supa_refresh(&client, &data_dir, &acc).await {
+        acc = refreshed_acc;
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    let Some(user_id) = acc.remote_user_id.clone() else {
+        return Ok(None);
+    };
+    let Some(access_token) = account_cloud_jwt(&acc).map(str::to_string) else {
+        return Ok(None);
+    };
+    Ok(Some(RealtimeSessionDto {
+        supabase_url: SUPABASE_URL.to_string(),
+        publishable_key: SUPABASE_PUBLISHABLE_KEY.to_string(),
+        access_token,
+        user_id,
+        username: account_cloud_tag(&acc),
+    }))
+}
+
+#[tauri::command]
+async fn cloud_friends_search_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<CloudLookupProfile>, String> {
+    let (client, data_dir, acc_opt) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let mut acc = acc_opt.ok_or_else(|| {
+        "Войдите в единый профиль во вкладке «Аккаунты», чтобы искать игроков.".to_string()
+    })?;
+    let (list, refreshed) = supa_friends_search(&client, &data_dir, &mut acc, &query).await?;
+    if refreshed {
+        persist_refreshed_account(&app, &state, &acc);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+async fn cloud_set_lobby_status_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    payload: LobbyStatusPayload,
+) -> Result<(), String> {
+    sync_lobby_status_best_effort(&app, &state, payload).await;
+    Ok(())
+}
+
+async fn sync_lobby_status_best_effort(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    payload: LobbyStatusPayload,
+) {
+    let (client, data_dir, acc_opt) = {
+        let Ok(cfg) = state.config.lock() else {
+            return;
+        };
+        (
+            state.http.clone(),
+            cfg.data_dir.clone(),
+            active_cloud_account_for_friends(&cfg),
+        )
+    };
+    let Some(mut acc) = acc_opt else {
+        return;
+    };
+    if let Ok(refreshed) = supa_set_lobby_status(&client, &data_dir, &mut acc, &payload).await {
+        if refreshed {
+            persist_refreshed_account(app, state, &acc);
+        }
+    }
 }
 
 fn to_friends_state_dto(username: String, dto: CloudFriendsDto) -> CloudFriendsStateDto {
@@ -2127,7 +2558,7 @@ async fn cloud_friends_list(
     if refreshed {
         persist_refreshed_account(&app, &state, &acc);
     }
-    Ok(to_friends_state_dto(acc.username, dto))
+    Ok(to_friends_state_dto(account_cloud_tag(&acc), dto))
 }
 
 #[tauri::command]
@@ -2193,7 +2624,7 @@ async fn cloud_friend_send(
     if refreshed {
         persist_refreshed_account(&app, &state, &acc);
     }
-    Ok(to_friends_state_dto(acc.username, dto))
+    Ok(to_friends_state_dto(account_cloud_tag(&acc), dto))
 }
 
 #[tauri::command]
@@ -2223,7 +2654,7 @@ async fn cloud_friend_respond(
     if refreshed {
         persist_refreshed_account(&app, &state, &acc);
     }
-    Ok(to_friends_state_dto(acc.username, dto))
+    Ok(to_friends_state_dto(account_cloud_tag(&acc), dto))
 }
 
 #[tauri::command]
@@ -2252,7 +2683,7 @@ async fn cloud_friend_remove(
     if refreshed {
         persist_refreshed_account(&app, &state, &acc);
     }
-    Ok(to_friends_state_dto(acc.username, dto))
+    Ok(to_friends_state_dto(account_cloud_tag(&acc), dto))
 }
 
 #[tauri::command]
@@ -2290,6 +2721,7 @@ fn coop_decode_ticket(room_code: String) -> Result<CoopTicket, String> {
 
 #[tauri::command]
 async fn coop_start_host(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     local_port: u16,
     room_name: String,
@@ -2306,22 +2738,41 @@ async fn coop_start_host(
         cfg.selected_account_id
             .as_ref()
             .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
-            .map(|a| a.username.clone())
+            .map(|a| account_cloud_tag(a))
             .unwrap_or_else(|| "SkylinePlayer".to_string())
     };
-    state
+    let status = state
         .coop
         .start_host_with_meta(
             local_port,
-            room_name,
+            room_name.clone(),
             host_nick,
             try_upnp,
-            mc_version,
-            engine,
-            loader,
+            mc_version.clone(),
+            engine.clone(),
+            loader.clone(),
             true,
         )
-        .await
+        .await?;
+
+    if status.active && status.room_code.is_some() {
+        sync_lobby_status_best_effort(
+            &app,
+            &state,
+            LobbyStatusPayload {
+                status: "hosting".to_string(),
+                room_name: Some(room_name),
+                room_code: status.room_code.clone(),
+                mc_version,
+                engine,
+                loader,
+                players_count: Some(1),
+                max_players: Some(20),
+            },
+        )
+        .await;
+    }
+    Ok(status)
 }
 
 #[derive(Serialize)]
@@ -2338,6 +2789,7 @@ fn server_get_state(state: State<'_, AppState>) -> LocalServerStatus {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn server_start_and_host(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     engine: GameEngine,
     mc_version: String,
@@ -2368,7 +2820,7 @@ async fn server_start_and_host(
             .selected_account_id
             .as_ref()
             .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
-            .map(|a| a.username.clone())
+            .map(|a| account_cloud_tag(a))
             .unwrap_or_else(|| "SkylinePlayer".to_string());
         let mods_dir = source_instance_id
             .as_deref()
@@ -2379,11 +2831,11 @@ async fn server_start_and_host(
 
     let req = StartServerRequest {
         engine,
-        mc_version,
+        mc_version: mc_version.clone(),
         loader,
         loader_version,
         horizon_channel,
-        room_name,
+        room_name: room_name.clone(),
         world_name,
         port,
         memory_mb,
@@ -2399,10 +2851,35 @@ async fn server_start_and_host(
         custom_commands,
     };
 
-    let (server, _host) = state
+    let (server, host) = state
         .server
         .start_and_host(&state.http, &data_dir, &state.coop, req, host_nick)
         .await?;
+
+    if host.active && host.room_code.is_some() {
+        sync_lobby_status_best_effort(
+            &app,
+            &state,
+            LobbyStatusPayload {
+                status: "hosting".to_string(),
+                room_name: Some(room_name),
+                room_code: host.room_code.clone(),
+                mc_version: Some(mc_version),
+                engine: Some(
+                    match engine {
+                        GameEngine::Java => "Java",
+                        GameEngine::RustHorizon => "RustHorizon",
+                    }
+                    .to_string(),
+                ),
+                loader: Some(loader.short_name().to_string()),
+                players_count: Some(1),
+                max_players,
+            },
+        )
+        .await;
+    }
+
     Ok(ServerAndCoopDto {
         server,
         coop: state.coop.snapshot(),
@@ -2410,13 +2887,28 @@ async fn server_start_and_host(
 }
 
 #[tauri::command]
-fn server_stop(state: State<'_, AppState>) -> ServerAndCoopDto {
+async fn server_stop(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<ServerAndCoopDto, String> {
     state.server.stop_server();
     state.coop.stop_host();
-    ServerAndCoopDto {
+    sync_lobby_status_best_effort(
+        &app,
+        &state,
+        LobbyStatusPayload {
+            status: "online".to_string(),
+            room_name: None,
+            room_code: None,
+            mc_version: None,
+            engine: None,
+            loader: None,
+            players_count: Some(1),
+            max_players: None,
+        },
+    )
+    .await;
+    Ok(ServerAndCoopDto {
         server: state.server.snapshot(),
         coop: state.coop.snapshot(),
-    }
+    })
 }
 
 #[tauri::command]
@@ -2440,9 +2932,24 @@ fn server_set_custom_commands(
 }
 
 #[tauri::command]
-fn coop_stop_host(state: State<'_, AppState>) -> CoopStateDto {
+async fn coop_stop_host(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<CoopStateDto, String> {
     state.coop.stop_host();
-    state.coop.snapshot()
+    sync_lobby_status_best_effort(
+        &app,
+        &state,
+        LobbyStatusPayload {
+            status: "online".to_string(),
+            room_name: None,
+            room_code: None,
+            mc_version: None,
+            engine: None,
+            loader: None,
+            players_count: Some(1),
+            max_players: None,
+        },
+    )
+    .await;
+    Ok(state.coop.snapshot())
 }
 
 #[tauri::command]
@@ -2608,9 +3115,17 @@ fn main() {
             import_discovered_build,
             cloud_friends_list,
             cloud_friends_lookup,
+            cloud_friends_search_cmd,
             cloud_friend_send,
             cloud_friend_respond,
             cloud_friend_remove,
+            cloud_oauth_resolve_cmd,
+            cloud_oauth_complete_cmd,
+            cloud_list_linked_cmd,
+            cloud_link_account_cmd,
+            cloud_unlink_account_cmd,
+            cloud_set_lobby_status_cmd,
+            cloud_get_realtime_session_cmd,
             toggle_friend_favorite,
             coop_get_state,
             coop_probe_ports,

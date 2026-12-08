@@ -37,6 +37,12 @@ pub struct Account {
     #[serde(default)]
     pub remote_user_id: Option<String>,
     #[serde(default)]
+    pub cloud_username: Option<String>,
+    #[serde(default)]
+    pub cloud_access_token: Option<String>,
+    #[serde(default)]
+    pub cloud_refresh_token: Option<String>,
+    #[serde(default)]
     pub skin_path: Option<String>,
     #[serde(default)]
     pub skin_variant: Option<String>,

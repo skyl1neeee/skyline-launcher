@@ -3,6 +3,7 @@ export type NavTab =
   | "profiles"
   | "mods"
   | "skins"
+  | "play_together"
   | "friends"
   | "accounts"
   | "customize"
@@ -43,7 +44,69 @@ export interface Account {
   skin_path?: string | null;
   skin_variant?: string | null;
   remote_user_id?: string | null;
+  cloud_username?: string | null;
+  cloud_access_token?: string | null;
+  cloud_refresh_token?: string | null;
   created_at: string;
+}
+
+export interface LinkedAccountDto {
+  id: string;
+  provider: "skyline" | "elyby" | "microsoft" | "offline" | string;
+  provider_account_id: string;
+  provider_username: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OAuthResolveDto {
+  needs_nickname: boolean;
+  suggested_username: string | null;
+  config: LauncherConfig | null;
+  avatar_data_urls?: Record<string, string> | null;
+  skin_data_urls?: Record<string, string> | null;
+  linked_accounts: LinkedAccountDto[];
+}
+
+export interface OAuthCompleteDto {
+  config: LauncherConfig;
+  avatar_data_urls: Record<string, string>;
+  skin_data_urls: Record<string, string>;
+  linked_accounts: LinkedAccountDto[];
+}
+
+export interface RealtimeSessionDto {
+  supabase_url: string;
+  publishable_key: string;
+  access_token: string;
+  user_id: string;
+  username: string;
+}
+
+export interface FriendNotificationItem {
+  id: string;
+  recipient_id: string;
+  sender_id: string;
+  sender_username: string;
+  kind: "host_started" | "friend_request" | "friend_accepted" | string;
+  title: string;
+  message: string;
+  room_code: string | null;
+  mc_version: string | null;
+  engine: string | null;
+  read: boolean;
+  created_at: string;
+}
+
+export interface LobbyStatusRequest {
+  status: "online" | "hosting" | "playing" | "offline";
+  room_name?: string | null;
+  room_code?: string | null;
+  mc_version?: string | null;
+  engine?: string | null;
+  loader?: string | null;
+  players_count?: number | null;
+  max_players?: number | null;
 }
 
 export interface CatalogSkinItem {
@@ -261,6 +324,13 @@ export interface CloudFriendItem {
   avatar_url: string | null;
   note: string;
   room_code: string | null;
+  status?: "hosting" | "online" | "playing" | "offline" | string;
+  room_name?: string | null;
+  mc_version?: string | null;
+  engine?: string | null;
+  loader?: string | null;
+  players_count?: number;
+  max_players?: number;
   created_at: string;
   updated_at: string;
 }

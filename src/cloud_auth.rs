@@ -34,16 +34,124 @@ struct RefreshRequest<'a> {
     refresh_token: &'a str,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedAccountDto {
+    pub id: String,
+    pub provider: String,
+    pub provider_account_id: String,
+    pub provider_username: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthResolveDto {
+    pub needs_nickname: bool,
+    pub suggested_username: Option<String>,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub mc_uuid: Option<String>,
+    pub avatar_url: Option<String>,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub linked_accounts: Vec<LinkedAccountDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeSessionDto {
+    pub supabase_url: String,
+    pub publishable_key: String,
+    pub access_token: String,
+    pub user_id: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LobbyStatusPayload {
+    pub status: String,
+    pub room_name: Option<String>,
+    pub room_code: Option<String>,
+    pub mc_version: Option<String>,
+    pub engine: Option<String>,
+    pub loader: Option<String>,
+    pub players_count: Option<u32>,
+    pub max_players: Option<u32>,
+}
+
 #[derive(Deserialize)]
 struct AuthFunctionResponse {
     ok: bool,
+    #[serde(default)]
+    needs_nickname: bool,
+    suggested_username: Option<String>,
     user_id: Option<String>,
     username: Option<String>,
     mc_uuid: Option<String>,
     avatar_url: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
+    #[serde(default)]
+    linked_accounts: Vec<LinkedAccountDto>,
     error: Option<String>,
+}
+
+pub fn provider_key_for_account(acc: &Account) -> (&'static str, String) {
+    match acc.kind {
+        AccountKind::SkylineCloud => (
+            "skyline",
+            acc.remote_user_id
+                .clone()
+                .unwrap_or_else(|| acc.uuid.clone()),
+        ),
+        AccountKind::ElyBy => ("elyby", acc.uuid.clone()),
+        AccountKind::Microsoft => ("microsoft", acc.uuid.clone()),
+        AccountKind::Offline => ("offline", acc.uuid.clone()),
+    }
+}
+
+pub fn account_cloud_tag(acc: &Account) -> String {
+    acc.cloud_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&acc.username)
+        .to_string()
+}
+
+pub fn account_cloud_jwt(acc: &Account) -> Option<&str> {
+    if acc.kind == AccountKind::SkylineCloud {
+        acc.cloud_access_token
+            .as_deref()
+            .or(acc.access_token.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        acc.cloud_access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
+pub fn account_cloud_refresh(acc: &Account) -> Option<&str> {
+    if acc.kind == AccountKind::SkylineCloud {
+        acc.cloud_refresh_token
+            .as_deref()
+            .or(acc.client_token.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        acc.cloud_refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
+pub fn account_has_cloud_session(acc: &Account) -> bool {
+    acc.remote_user_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && account_cloud_jwt(acc).is_some()
 }
 
 pub fn avatars_dir(data_dir: &Path) -> PathBuf {
@@ -131,18 +239,56 @@ fn account_from_auth_response(
     Ok(Account {
         id: Uuid::new_v4().to_string(),
         kind: AccountKind::SkylineCloud,
-        username,
+        username: username.clone(),
         uuid: mc_uuid,
         ely_login: email_hint,
-        access_token: Some(access_token),
-        client_token: Some(refresh_token),
+        access_token: Some(access_token.clone()),
+        client_token: Some(refresh_token.clone()),
         avatar_path: None,
         avatar_url: resp.avatar_url.filter(|s| !s.trim().is_empty()),
         skin_path: None,
         skin_variant: None,
         remote_user_id: Some(user_id),
+        cloud_username: Some(username.clone()),
+        cloud_access_token: Some(access_token.clone()),
+        cloud_refresh_token: Some(refresh_token.clone()),
         created_at: Utc::now().to_rfc3339(),
     })
+}
+
+async fn call_launcher_auth_bearer<T: Serialize>(
+    client: &Client,
+    jwt: &str,
+    payload: &T,
+) -> Result<Result<AuthFunctionResponse, u16>, String> {
+    let endpoint = format!("{SUPABASE_URL}/functions/v1/launcher-auth");
+    let res = client
+        .post(endpoint)
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к облачному серверу: {e}"))?;
+
+    let status = res.status().as_u16();
+    if status == 401 {
+        return Ok(Err(status));
+    }
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения ответа сервера: {e}"))?;
+    let parsed: AuthFunctionResponse = serde_json::from_str(&text)
+        .map_err(|e| format!("Некорректный ответ сервера ({status}): {e}"))?;
+
+    if !parsed.ok || !(200..300).contains(&status) {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| format!("Ошибка профиля БД (HTTP {status}).")));
+    }
+
+    Ok(Ok(parsed))
 }
 
 async fn call_launcher_auth<T: Serialize>(
@@ -249,14 +395,12 @@ pub async fn cloud_refresh_session(
     data_dir: &Path,
     account: &Account,
 ) -> Result<Account, String> {
-    if account.kind != AccountKind::SkylineCloud {
+    let Some(refresh_token) = account_cloud_refresh(account) else {
+        if account.kind == AccountKind::SkylineCloud {
+            return Err("Токен обновления отсутствует — войдите в аккаунт снова.".to_string());
+        }
         return Ok(account.clone());
-    }
-    let refresh_token = account
-        .client_token
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Токен обновления отсутствует — войдите в аккаунт снова.".to_string())?;
+    };
 
     let parsed = call_launcher_auth(
         client,
@@ -272,16 +416,27 @@ pub async fn cloud_refresh_session(
         updated.remote_user_id = Some(uid);
     }
     if let Some(name) = parsed.username {
-        updated.username = name;
+        updated.cloud_username = Some(name.clone());
+        if updated.kind == AccountKind::SkylineCloud {
+            updated.username = name;
+        }
     }
-    if let Some(uuid) = parsed.mc_uuid {
-        updated.uuid = uuid;
+    if updated.kind == AccountKind::SkylineCloud {
+        if let Some(uuid) = parsed.mc_uuid {
+            updated.uuid = uuid;
+        }
+        if let Some(ref at) = parsed.access_token {
+            updated.access_token = Some(at.clone());
+        }
+        if let Some(ref rt) = parsed.refresh_token {
+            updated.client_token = Some(rt.clone());
+        }
     }
     if let Some(at) = parsed.access_token {
-        updated.access_token = Some(at);
+        updated.cloud_access_token = Some(at);
     }
     if let Some(rt) = parsed.refresh_token {
-        updated.client_token = Some(rt);
+        updated.cloud_refresh_token = Some(rt);
     }
 
     let prev_url = updated.avatar_url.clone();
@@ -290,6 +445,153 @@ pub async fn cloud_refresh_session(
     let _ = sync_remote_avatar_cache(client, data_dir, &mut updated, force_redownload).await;
 
     Ok(updated)
+}
+
+pub async fn cloud_oauth_resolve(
+    client: &Client,
+    account: &Account,
+) -> Result<OAuthResolveDto, String> {
+    let (provider, provider_account_id) = provider_key_for_account(account);
+    let parsed = call_launcher_auth(
+        client,
+        &serde_json::json!({
+            "action": "oauth_resolve",
+            "provider": provider,
+            "provider_account_id": provider_account_id,
+            "provider_username": account.username,
+        }),
+    )
+    .await?;
+
+    Ok(OAuthResolveDto {
+        needs_nickname: parsed.needs_nickname,
+        suggested_username: parsed.suggested_username,
+        user_id: parsed.user_id,
+        username: parsed.username,
+        mc_uuid: parsed.mc_uuid,
+        avatar_url: parsed.avatar_url,
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        linked_accounts: parsed.linked_accounts,
+    })
+}
+
+pub async fn cloud_oauth_complete(
+    client: &Client,
+    account: &Account,
+    username: &str,
+) -> Result<OAuthResolveDto, String> {
+    let clean_name = validate_cloud_username(username)?;
+    let (provider, provider_account_id) = provider_key_for_account(account);
+    let parsed = call_launcher_auth(
+        client,
+        &serde_json::json!({
+            "action": "oauth_complete",
+            "provider": provider,
+            "provider_account_id": provider_account_id,
+            "provider_username": account.username,
+            "username": clean_name,
+            "mc_uuid": account.uuid,
+            "avatar_url": account.avatar_url,
+        }),
+    )
+    .await?;
+
+    Ok(OAuthResolveDto {
+        needs_nickname: false,
+        suggested_username: None,
+        user_id: parsed.user_id,
+        username: parsed.username,
+        mc_uuid: parsed.mc_uuid,
+        avatar_url: parsed.avatar_url,
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        linked_accounts: parsed.linked_accounts,
+    })
+}
+
+async fn call_launcher_auth_authed(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    payload: serde_json::Value,
+) -> Result<(AuthFunctionResponse, bool), String> {
+    let jwt = account_cloud_jwt(account)
+        .ok_or_else(|| "Требуется вход в единый профиль БД.".to_string())?
+        .to_string();
+
+    match call_launcher_auth_bearer(client, &jwt, &payload).await? {
+        Ok(parsed) => Ok((parsed, false)),
+        Err(_) => {
+            let refreshed = cloud_refresh_session(client, data_dir, account).await?;
+            *account = refreshed;
+            let new_jwt = account_cloud_jwt(account)
+                .ok_or_else(|| "Сессия БД истекла.".to_string())?
+                .to_string();
+            match call_launcher_auth_bearer(client, &new_jwt, &payload).await? {
+                Ok(parsed) => Ok((parsed, true)),
+                Err(code) => Err(format!("Сессия БД истекла (HTTP {code}). Войдите снова.")),
+            }
+        }
+    }
+}
+
+pub async fn cloud_list_linked(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+) -> Result<(Vec<LinkedAccountDto>, bool), String> {
+    let (parsed, refreshed) = call_launcher_auth_authed(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({ "action": "list_linked" }),
+    )
+    .await?;
+    Ok((parsed.linked_accounts, refreshed))
+}
+
+pub async fn cloud_link_provider(
+    client: &Client,
+    data_dir: &Path,
+    primary_account: &mut Account,
+    target_account: &Account,
+) -> Result<(Vec<LinkedAccountDto>, bool), String> {
+    let (provider, provider_account_id) = provider_key_for_account(target_account);
+    let (parsed, refreshed) = call_launcher_auth_authed(
+        client,
+        data_dir,
+        primary_account,
+        serde_json::json!({
+            "action": "link_provider",
+            "provider": provider,
+            "provider_account_id": provider_account_id,
+            "provider_username": target_account.username,
+        }),
+    )
+    .await?;
+    Ok((parsed.linked_accounts, refreshed))
+}
+
+pub async fn cloud_unlink_provider(
+    client: &Client,
+    data_dir: &Path,
+    primary_account: &mut Account,
+    provider: &str,
+    provider_account_id: &str,
+) -> Result<(Vec<LinkedAccountDto>, bool), String> {
+    let (parsed, refreshed) = call_launcher_auth_authed(
+        client,
+        data_dir,
+        primary_account,
+        serde_json::json!({
+            "action": "unlink_provider",
+            "provider": provider,
+            "provider_account_id": provider_account_id,
+        }),
+    )
+    .await?;
+    Ok((parsed.linked_accounts, refreshed))
 }
 
 pub async fn sync_remote_avatar_cache(
@@ -530,8 +832,26 @@ pub struct CloudFriendItem {
     #[serde(default)]
     pub note: String,
     pub room_code: Option<String>,
+    #[serde(default = "default_offline_status")]
+    pub status: String,
+    #[serde(default)]
+    pub room_name: Option<String>,
+    #[serde(default)]
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub players_count: u32,
+    #[serde(default)]
+    pub max_players: u32,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_offline_status() -> String {
+    "offline".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -573,6 +893,8 @@ struct LookupApiResponse {
     #[serde(default)]
     exists: bool,
     profile: Option<CloudLookupProfile>,
+    #[serde(default)]
+    profiles: Vec<CloudLookupProfile>,
 }
 
 async fn post_friends_raw(
@@ -607,21 +929,21 @@ async fn call_friends_endpoint(
     account: &mut Account,
     payload: serde_json::Value,
 ) -> Result<(u16, String, bool), String> {
-    if account.kind != AccountKind::SkylineCloud {
-        return Err("Добавление друзей доступно после входа в аккаунт Skyline Cloud.".to_string());
+    if !account_has_cloud_session(account) {
+        return Err("Войдите в единый профиль БД или привяжите текущий аккаунт во вкладке «Аккаунты».".to_string());
     }
 
-    let jwt = account.access_token.clone().unwrap_or_default();
+    let jwt = account_cloud_jwt(account).unwrap_or_default().to_string();
     match post_friends_raw(client, &jwt, &payload).await? {
         Ok((st, text)) => Ok((st, text, false)),
         Err(_) => {
             let refreshed = cloud_refresh_session(client, data_dir, account).await?;
             *account = refreshed;
-            let new_jwt = account.access_token.clone().unwrap_or_default();
+            let new_jwt = account_cloud_jwt(account).unwrap_or_default().to_string();
             match post_friends_raw(client, &new_jwt, &payload).await? {
                 Ok((st, text)) => Ok((st, text, true)),
                 Err(code) => Err(format!(
-                    "Сессия Skyline Cloud истекла (HTTP {code}). Войдите в аккаунт повторно."
+                    "Сессия БД истекла (HTTP {code}). Войдите в аккаунт повторно."
                 )),
             }
         }
@@ -731,6 +1053,70 @@ pub async fn cloud_friends_respond_request(
     Ok((parse_friends_response(st, &text)?, refreshed))
 }
 
+pub async fn cloud_friends_search(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    query: &str,
+) -> Result<(Vec<CloudLookupProfile>, bool), String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({ "action": "lookup", "username": trimmed }),
+    )
+    .await?;
+    let parsed: LookupApiResponse = serde_json::from_str(&text)
+        .map_err(|e| format!("Некорректный ответ поиска ({st}): {e}"))?;
+    if !parsed.ok || !(200..300).contains(&st) {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| format!("Ошибка поиска игрока (HTTP {st}).")));
+    }
+    let list = if !parsed.profiles.is_empty() {
+        parsed.profiles
+    } else if parsed.exists {
+        parsed.profile.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    Ok((list, refreshed))
+}
+
+pub async fn cloud_set_lobby_status(
+    client: &Client,
+    data_dir: &Path,
+    account: &mut Account,
+    payload: &LobbyStatusPayload,
+) -> Result<bool, String> {
+    let (st, text, refreshed) = call_friends_endpoint(
+        client,
+        data_dir,
+        account,
+        serde_json::json!({
+            "action": "set_lobby_status",
+            "status": payload.status,
+            "room_name": payload.room_name.as_deref().unwrap_or(""),
+            "room_code": payload.room_code,
+            "mc_version": payload.mc_version,
+            "engine": payload.engine.as_deref().unwrap_or("Java"),
+            "loader": payload.loader.as_deref().unwrap_or("Vanilla"),
+            "players_count": payload.players_count.unwrap_or(1),
+            "max_players": payload.max_players.unwrap_or(20),
+        }),
+    )
+    .await?;
+
+    if !(200..300).contains(&st) {
+        return Err(format!("Ошибка обновления статуса лобби (HTTP {st}): {text}"));
+    }
+    Ok(refreshed)
+}
+
 pub async fn cloud_friends_remove(
     client: &Client,
     data_dir: &Path,
@@ -790,6 +1176,9 @@ mod tests {
             skin_path: None,
             skin_variant: None,
             remote_user_id: None,
+            cloud_username: None,
+            cloud_access_token: None,
+            cloud_refresh_token: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         };
 
@@ -817,5 +1206,35 @@ mod tests {
         assert_eq!(ok.outgoing.len(), 1);
         assert_eq!(ok.outgoing[0].username, "Alex99");
         assert_eq!(ok.message.as_deref(), Some("Запрос отправлен"));
+    }
+
+    #[test]
+    fn account_cloud_session_works_for_linked_providers() {
+        let mut acc = Account {
+            id: "e1".to_string(),
+            kind: AccountKind::ElyBy,
+            username: "ElyNick".to_string(),
+            uuid: "abc".repeat(10),
+            ely_login: Some("ely@example.com".to_string()),
+            access_token: Some("ely_game_token".to_string()),
+            client_token: Some("ely_client".to_string()),
+            avatar_path: None,
+            avatar_url: None,
+            skin_path: None,
+            skin_variant: None,
+            remote_user_id: None,
+            cloud_username: None,
+            cloud_access_token: None,
+            cloud_refresh_token: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        assert!(!account_has_cloud_session(&acc));
+
+        acc.remote_user_id = Some("uid-123".to_string());
+        acc.cloud_username = Some("TagPlayer".to_string());
+        acc.cloud_access_token = Some("jwt-123".to_string());
+        assert!(account_has_cloud_session(&acc));
+        assert_eq!(account_cloud_tag(&acc), "TagPlayer");
+        assert_eq!(account_cloud_jwt(&acc), Some("jwt-123"));
     }
 }
