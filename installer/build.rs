@@ -23,8 +23,8 @@ fn main() {
              BEGIN\n\
                VALUE \"ProductName\", \"Skyline Launcher Setup\"\n\
                VALUE \"FileDescription\", \"Skyline Launcher Setup\"\n\
-               VALUE \"FileVersion\", \"0.5.1\"\n\
-               VALUE \"ProductVersion\", \"0.5.1\"\n\
+               VALUE \"FileVersion\", \"0.5.2\"\n\
+               VALUE \"ProductVersion\", \"0.5.2\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

@@ -219,6 +219,7 @@ export interface HorizonRemoteMod {
   game_version: string;
   published: string;
   download_url: string;
+  icon_url?: string | null;
 }
 
 export interface HorizonModsState {
@@ -396,6 +397,7 @@ export interface InstalledMod {
   size_bytes: number;
   modrinth_project_id: string | null;
   modrinth_version_id: string | null;
+  icon_data_url?: string | null;
 }
 
 export interface McVersionEntry {

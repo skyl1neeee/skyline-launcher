@@ -433,6 +433,7 @@ pub fn scan_installed_mods(mods_dir: &Path) -> Vec<InstalledMod> {
                 version: "?".to_string(),
                 description: String::new(),
                 loader_hint: "JAR".to_string(),
+                icon_data_url: extract_zip_icon_data_url(&path),
             }
         });
 
@@ -451,6 +452,7 @@ pub fn scan_installed_mods(mods_dir: &Path) -> Vec<InstalledMod> {
             size_bytes,
             modrinth_project_id: mr_rec.map(|r| r.project_id.clone()),
             modrinth_version_id: mr_rec.map(|r| r.version_id.clone()),
+            icon_data_url: parsed.icon_data_url,
         });
     }
 
@@ -499,6 +501,7 @@ pub fn scan_all_instance_addons(inst_dir: &Path) -> Vec<InstalledMod> {
                 .to_string();
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
             let mr_rec = meta_map.get(base_key);
+            let icon_data_url = extract_zip_icon_data_url(&path);
             result.push(InstalledMod {
                 file_name,
                 file_path: path,
@@ -511,6 +514,7 @@ pub fn scan_all_instance_addons(inst_dir: &Path) -> Vec<InstalledMod> {
                 size_bytes,
                 modrinth_project_id: mr_rec.map(|r| r.project_id.clone()),
                 modrinth_version_id: mr_rec.map(|r| r.version_id.clone()),
+                icon_data_url,
             });
         }
     }
@@ -550,6 +554,101 @@ struct ParsedModMeta {
     version: String,
     description: String,
     loader_hint: String,
+    icon_data_url: Option<String>,
+}
+
+fn detect_image_mime(bytes: &[u8], file_name: &str) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        let lower = file_name.to_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else {
+            "image/png"
+        }
+    }
+}
+
+fn extract_icon_paths_from_json_value(val: &serde_json::Value) -> Vec<String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let clean = s.trim();
+            if clean.is_empty() {
+                Vec::new()
+            } else {
+                vec![clean.to_string()]
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(u32, String)> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let s = v.as_str()?.trim();
+                    if s.is_empty() {
+                        return None;
+                    }
+                    let size = k.parse::<u32>().unwrap_or(0);
+                    Some((size, s.to_string()))
+                })
+                .collect();
+            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            entries.into_iter().map(|(_, p)| p).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn extract_icon_from_zip(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    preferred: &[String],
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for pref in preferred {
+        let clean = pref.trim().trim_start_matches("./").trim_start_matches('/');
+        if !clean.is_empty() && !candidates.iter().any(|c| c.eq_ignore_ascii_case(clean)) {
+            candidates.push(clean.to_string());
+        }
+    }
+    for fallback in ["icon.png", "pack.png", "logo.png"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback.to_string());
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(mut f) = archive.by_name(&candidate) else {
+            continue;
+        };
+        if f.size() == 0 || f.size() > 256 * 1024 {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            continue;
+        }
+        let mime = detect_image_mime(&buf, &candidate);
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
+        return Some(format!("data:{mime};base64,{b64}"));
+    }
+    None
+}
+
+fn extract_zip_icon_data_url(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    extract_icon_from_zip(&mut archive, &[])
 }
 
 fn parse_mod_jar_metadata(jar_path: &Path) -> Option<ParsedModMeta> {
@@ -557,68 +656,82 @@ fn parse_mod_jar_metadata(jar_path: &Path) -> Option<ParsedModMeta> {
     let mut archive = zip::ZipArchive::new(file).ok()?;
 
     // 1. Fabric (`fabric.mod.json`)
-    if let Ok(mut f) = archive.by_name("fabric.mod.json") {
+    let fabric_json = archive.by_name("fabric.mod.json").ok().and_then(|mut f| {
         let mut s = String::new();
-        if f.read_to_string(&mut s).is_ok() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let name = v
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(&id)
-                    .to_string();
-                let version = v
+        f.read_to_string(&mut s).ok().map(|_| s)
+    });
+    if let Some(s) = fabric_json {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let name = v
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let version = v
+                .get("version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("?")
+                .to_string();
+            let description = v
+                .get("description")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let icon_paths = v
+                .get("icon")
+                .map(extract_icon_paths_from_json_value)
+                .unwrap_or_default();
+            let icon_data_url = extract_icon_from_zip(&mut archive, &icon_paths);
+            return Some(ParsedModMeta {
+                mod_id: id,
+                name,
+                version,
+                description,
+                loader_hint: "Fabric".to_string(),
+                icon_data_url,
+            });
+        }
+    }
+
+    // 2. Quilt (`quilt.mod.json`)
+    let quilt_json = archive.by_name("quilt.mod.json").ok().and_then(|mut f| {
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok().map(|_| s)
+    });
+    if let Some(s) = quilt_json {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            if let Some(ql) = v.get("quilt_loader") {
+                let id = ql.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let version = ql
                     .get("version")
                     .and_then(|x| x.as_str())
                     .unwrap_or("?")
                     .to_string();
-                let description = v
-                    .get("description")
+                let meta = ql.get("metadata");
+                let name = meta
+                    .and_then(|m| m.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&id)
+                    .to_string();
+                let description = meta
+                    .and_then(|m| m.get("description"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                let icon_paths = meta
+                    .and_then(|m| m.get("icon"))
+                    .map(extract_icon_paths_from_json_value)
+                    .unwrap_or_default();
+                let icon_data_url = extract_icon_from_zip(&mut archive, &icon_paths);
                 return Some(ParsedModMeta {
                     mod_id: id,
                     name,
                     version,
                     description,
-                    loader_hint: "Fabric".to_string(),
+                    loader_hint: "Quilt".to_string(),
+                    icon_data_url,
                 });
-            }
-        }
-    }
-
-    // 2. Quilt (`quilt.mod.json`)
-    if let Ok(mut f) = archive.by_name("quilt.mod.json") {
-        let mut s = String::new();
-        if f.read_to_string(&mut s).is_ok() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                if let Some(ql) = v.get("quilt_loader") {
-                    let id = ql.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let version = ql
-                        .get("version")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("?")
-                        .to_string();
-                    let meta = ql.get("metadata");
-                    let name = meta
-                        .and_then(|m| m.get("name"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(&id)
-                        .to_string();
-                    let description = meta
-                        .and_then(|m| m.get("description"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    return Some(ParsedModMeta {
-                        mod_id: id,
-                        name,
-                        version,
-                        description,
-                        loader_hint: "Quilt".to_string(),
-                    });
-                }
             }
         }
     }
@@ -628,44 +741,55 @@ fn parse_mod_jar_metadata(jar_path: &Path) -> Option<ParsedModMeta> {
         ("META-INF/neoforge.mods.toml", "NeoForge"),
         ("META-INF/mods.toml", "Forge"),
     ] {
-        if let Ok(mut f) = archive.by_name(toml_name) {
+        let toml_txt = archive.by_name(toml_name).ok().and_then(|mut f| {
             let mut s = String::new();
-            if f.read_to_string(&mut s).is_ok() {
-                if let Ok(val) = s.parse::<toml::Value>() {
-                    if let Some(first_mod) = val
-                        .get("mods")
-                        .and_then(|m| m.as_array())
-                        .and_then(|a| a.first())
-                    {
-                        let id = first_mod
-                            .get("modId")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let name = first_mod
-                            .get("displayName")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(&id)
-                            .to_string();
-                        let version = first_mod
-                            .get("version")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("?")
-                            .to_string();
-                        let description = first_mod
-                            .get("description")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        return Some(ParsedModMeta {
-                            mod_id: id,
-                            name,
-                            version,
-                            description,
-                            loader_hint: hint.to_string(),
-                        });
-                    }
+            f.read_to_string(&mut s).ok().map(|_| s)
+        });
+        if let Some(s) = toml_txt {
+            if let Ok(val) = s.parse::<toml::Value>() {
+                if let Some(first_mod) = val
+                    .get("mods")
+                    .and_then(|m| m.as_array())
+                    .and_then(|a| a.first())
+                {
+                    let id = first_mod
+                        .get("modId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = first_mod
+                        .get("displayName")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let version = first_mod
+                        .get("version")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let description = first_mod
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let logo_paths: Vec<String> = first_mod
+                        .get("logoFile")
+                        .or_else(|| val.get("logoFile"))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| vec![p.to_string()])
+                        .unwrap_or_default();
+                    let icon_data_url = extract_icon_from_zip(&mut archive, &logo_paths);
+                    return Some(ParsedModMeta {
+                        mod_id: id,
+                        name,
+                        version,
+                        description,
+                        loader_hint: hint.to_string(),
+                        icon_data_url,
+                    });
                 }
             }
         }
@@ -846,6 +970,82 @@ description="Recipe viewer"
 
         delete_mod(&rp_off).unwrap();
         assert_eq!(scan_all_instance_addons(&tmp).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_icons_from_fabric_forge_and_resourcepack_archives() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustmc-mod-icons-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("mods")).unwrap();
+        std::fs::create_dir_all(tmp.join("resourcepacks")).unwrap();
+
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+
+        // Fabric JAR with assets/<id>/icon.png
+        {
+            let f = std::fs::File::create(tmp.join("mods").join("fabric-icon.jar")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"id":"myfab","name":"MyFab","version":"1.0.0","icon":"assets/myfab/icon.png"}"#)
+                .unwrap();
+            zw.start_file("assets/myfab/icon.png", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Forge JAR with logoFile
+        {
+            let f = std::fs::File::create(tmp.join("mods").join("forge-logo.jar")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("META-INF/mods.toml", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(
+                br#"[[mods]]
+modId="myforge"
+version="2.0.0"
+displayName="MyForge"
+logoFile="logo.png"
+"#,
+            )
+            .unwrap();
+            zw.start_file("logo.png", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Resource pack ZIP with pack.png
+        {
+            let f = std::fs::File::create(tmp.join("resourcepacks").join("cool-pack.zip")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("pack.png", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let addons = scan_all_instance_addons(&tmp);
+        assert_eq!(addons.len(), 3);
+        for item in &addons {
+            let icon = item
+                .icon_data_url
+                .as_deref()
+                .expect("expected extracted icon_data_url");
+            assert!(
+                icon.starts_with("data:image/png;base64,"),
+                "unexpected icon header for {}: {icon}",
+                item.file_name
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -42,7 +42,7 @@ try {
 $Built = Join-Path $TargetDir "release\skyline-installer.exe"
 if (-not (Test-Path $Built)) { throw "Built installer not found at $Built" }
 
-$FinalSetup = Join-Path $DistDir "SkylineLauncher-Setup-0.5.1.exe"
+$FinalSetup = Join-Path $DistDir "SkylineLauncher-Setup-0.5.2.exe"
 Copy-Item -Force $Built $FinalSetup
 $SizeMb = [math]::Round((Get-Item $FinalSetup).Length / 1MB, 2)
 Write-Host "Created installer: $FinalSetup ($SizeMb MB)"

@@ -146,6 +146,8 @@ pub struct HorizonRemoteMod {
     #[serde(default)]
     pub published: String,
     pub download_url: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 /// Searches adjacent folders and workspace parents for a pre-installed `horizon-client.exe`.
@@ -994,6 +996,7 @@ pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
                 .unwrap_or(active_name)
                 .to_string();
             let id = format!("{folder}:{stem}");
+            let icon_data_url = extract_zip_icon_data_url(&path);
             list.push(HorizonModItem {
                 id,
                 file_name,
@@ -1004,7 +1007,7 @@ pub fn scan_horizon_hmods(inst_dir: &Path) -> Vec<HorizonModItem> {
                 enabled,
                 size_bytes,
                 folder: folder.to_string(),
-                icon_data_url: None,
+                icon_data_url,
             });
         }
     }
@@ -1028,23 +1031,74 @@ pub fn scan_horizon_as_installed_mods(inst_dir: &Path) -> Vec<crate::models::Ins
             size_bytes: m.size_bytes,
             modrinth_project_id: None,
             modrinth_version_id: None,
+            icon_data_url: m.icon_data_url,
         })
         .collect()
 }
 
-fn extract_hmod_icon_data_url(zip: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
-    let mut f = zip.by_name("icon.png").ok()?;
-    if f.size() > 128 * 1024 {
-        return None;
+fn detect_image_mime(bytes: &[u8], file_name: &str) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        let lower = file_name.to_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else {
+            "image/png"
+        }
     }
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    if buf.is_empty() {
-        return None;
+}
+
+fn extract_hmod_icon_data_url(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    preferred_icon: Option<&str>,
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_icon {
+        let clean = pref.trim().trim_start_matches("./").trim_start_matches('/');
+        if !clean.is_empty() {
+            candidates.push(clean.to_string());
+        }
     }
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
-    Some(format!("data:image/png;base64,{b64}"))
+    for fallback in ["icon.png", "pack.png", "logo.png", "assets/icon.png"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback.to_string());
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(mut f) = zip.by_name(&candidate) else {
+            continue;
+        };
+        if f.size() == 0 || f.size() > 256 * 1024 {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            continue;
+        }
+        let mime = detect_image_mime(&buf, &candidate);
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
+        return Some(format!("data:{mime};base64,{b64}"));
+    }
+    None
+}
+
+fn extract_zip_icon_data_url(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+    extract_hmod_icon_data_url(&mut zip, None)
 }
 
 fn parse_hmod_zip_manifest(
@@ -1084,6 +1138,11 @@ fn parse_hmod_zip_manifest(
         .and_then(|v| v.as_str())
         .unwrap_or("Мод Horizon (.hmod)")
         .to_string();
+    let preferred_icon = val
+        .get("icon")
+        .or_else(|| mod_tbl.and_then(|m| m.get("icon")))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let kind = if val.get("wasm").is_some() || zip.by_name("mod.wasm").is_ok() {
         "WASM".to_string()
     } else if val.get("native").is_some() {
@@ -1091,7 +1150,7 @@ fn parse_hmod_zip_manifest(
     } else {
         "Content".to_string()
     };
-    let icon = extract_hmod_icon_data_url(&mut zip);
+    let icon = extract_hmod_icon_data_url(&mut zip, preferred_icon.as_deref());
     Some((id, name, version, desc, kind, icon))
 }
 
@@ -1319,6 +1378,15 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
             })
             .unwrap_or_default();
 
+        let icon_url = item
+            .get("icon_url")
+            .or_else(|| item.get("icon"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(format!("{mirror_base}/pages/icons/{id}.png")));
+
         out.push(HorizonRemoteMod {
             id: id.clone(),
             name: item
@@ -1351,6 +1419,7 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
                 .unwrap_or("")
                 .to_string(),
             download_url,
+            icon_url,
         });
     }
 
@@ -2152,8 +2221,16 @@ mod tests {
         assert_eq!(parsed[0].id, "zoom");
         assert!(!parsed[0].requires_sdk);
         assert_eq!(parsed[0].download_url, "https://dl.playhorizon.dev/mods/files/zoom-3.0.3.hmod");
+        assert_eq!(
+            parsed[0].icon_url.as_deref(),
+            Some("https://dl.playhorizon.dev/mods/pages/icons/zoom.png")
+        );
         assert_eq!(parsed[0].author, "Horizon");
         assert_eq!(parsed[1].id, "skins_3d");
+        assert_eq!(
+            parsed[1].icon_url.as_deref(),
+            Some("https://dl.playhorizon.dev/mods/pages/icons/skins_3d.png")
+        );
         assert!(parsed[1].requires_sdk);
 
         let tmp = std::env::temp_dir().join(format!("skyline-hscan-{}", uuid::Uuid::new_v4().simple()));

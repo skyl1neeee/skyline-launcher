@@ -848,6 +848,19 @@ export function HomePage({
                   gap: 6,
                 }}
               >
+                {m.icon_data_url && (
+                  <img
+                    src={m.icon_data_url}
+                    alt=""
+                    style={{
+                      width: 16,
+                      height: 16,
+                      borderRadius: 4,
+                      objectFit: "cover",
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
                 <span>{m.name}</span>
                 <span className="font-mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
                   {m.version}

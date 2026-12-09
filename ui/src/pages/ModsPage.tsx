@@ -10,7 +10,6 @@ import {
   Trash2,
   Check,
   AlertTriangle,
-  Package,
   ArrowUpCircle,
 } from "lucide-react";
 import { api, formatBytes, formatDownloads } from "../api";
@@ -22,6 +21,7 @@ import type {
 } from "../types";
 import { SpotlightCard } from "../components/SpotlightCard";
 import { MagneticButton } from "../components/MagneticButton";
+import { ModIcon } from "../components/ModIcon";
 
 interface ModsPageProps {
   instances: Instance[];
@@ -461,35 +461,7 @@ export function ModsPage({
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0, flex: 1 }}>
-                          {hit.icon_url ? (
-                            <img
-                              src={hit.icon_url}
-                              alt=""
-                              style={{
-                                width: 52,
-                                height: 52,
-                                borderRadius: 12,
-                                objectFit: "cover",
-                                background: "rgba(255,255,255,0.05)",
-                                flexShrink: 0,
-                              }}
-                            />
-                          ) : (
-                            <div
-                              style={{
-                                width: 52,
-                                height: 52,
-                                borderRadius: 12,
-                                background: "rgba(255,255,255,0.05)",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                                flexShrink: 0,
-                              }}
-                            >
-                              <Package size={22} color="#64748B" />
-                            </div>
-                          )}
+                          <ModIcon src={hit.icon_url} size={52} radius={12} accentColor="#64748B" accentBg="rgba(255,255,255,0.05)" />
 
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -787,6 +759,8 @@ export function ModsPage({
                               }}
                             />
                           </button>
+
+                          <ModIcon src={m.icon_data_url} size={40} radius={10} />
 
                           <div style={{ minWidth: 0 }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

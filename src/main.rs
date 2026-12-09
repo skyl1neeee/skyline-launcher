@@ -3045,7 +3045,7 @@ fn import_discovered_build(
 
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.5.1")
+        .user_agent("skyline-launcher/0.5.2")
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();

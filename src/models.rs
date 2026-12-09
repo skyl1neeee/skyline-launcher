@@ -262,6 +262,8 @@ pub struct InstalledMod {
     pub size_bytes: u64,
     pub modrinth_project_id: Option<String>,
     pub modrinth_version_id: Option<String>,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]

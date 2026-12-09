@@ -17,6 +17,7 @@ import {
 import { api, formatBytes, formatDownloads } from "../api";
 import type {
   HorizonExtrasSettings,
+  HorizonModItem,
   HorizonModsState,
   HorizonRemoteMod,
   InstalledMod,
@@ -25,6 +26,7 @@ import type {
 } from "../types";
 import { SpotlightCard } from "./SpotlightCard";
 import { MagneticButton } from "./MagneticButton";
+import { ModIcon } from "./ModIcon";
 
 interface HorizonModsViewProps {
   instances: Instance[];
@@ -160,15 +162,25 @@ export function HorizonModsView({
   }, [subTab, packType]);
 
   const installedLookup = useMemo(() => {
-    const byId = new Map<string, { enabled: boolean; file_name: string }>();
-    const byStem = new Map<string, { enabled: boolean; file_name: string }>();
+    const byId = new Map<string, HorizonModItem>();
+    const byStem = new Map<string, HorizonModItem>();
     for (const m of state?.hmods ?? []) {
       const cleanId = m.id.includes(":") ? m.id.split(":").pop() || m.id : m.id;
-      byId.set(cleanId.toLowerCase(), { enabled: m.enabled, file_name: m.file_name });
-      byStem.set(m.file_name.toLowerCase(), { enabled: m.enabled, file_name: m.file_name });
+      byId.set(cleanId.toLowerCase(), m);
+      byStem.set(m.file_name.toLowerCase(), m);
     }
     return { byId, byStem };
   }, [state?.hmods]);
+
+  const remoteIconById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rm of state?.remote_mods ?? []) {
+      if (rm.icon_url) {
+        map.set(rm.id.toLowerCase(), rm.icon_url);
+      }
+    }
+    return map;
+  }, [state?.remote_mods]);
 
   const filterCounts = useMemo(() => {
     const all = state?.remote_mods ?? [];
@@ -623,31 +635,41 @@ export function HorizonModsView({
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "flex-start",
-                            gap: 8,
+                            gap: 10,
                           }}
                         >
-                          <div style={{ minWidth: 0 }}>
-                            <div
-                              style={{
-                                fontWeight: 700,
-                                fontSize: 14,
-                                color: "#F8FAFC",
-                                whiteSpace: "nowrap",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
-                            >
-                              {rm.name}
-                            </div>
-                            <div
-                              className="font-mono"
-                              style={{
-                                fontSize: 10.5,
-                                color: "var(--text-muted)",
-                                marginTop: 2,
-                              }}
-                            >
-                              {rm.author} · v{rm.version} · {formatBytes(rm.size_bytes)}
+                          <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                            <ModIcon
+                              src={instMatch?.icon_data_url || rm.icon_url}
+                              fallbackSrc={rm.icon_url}
+                              size={44}
+                              radius={11}
+                              accentColor={meta.color}
+                              accentBg={meta.bg}
+                            />
+                            <div style={{ minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontWeight: 700,
+                                  fontSize: 14,
+                                  color: "#F8FAFC",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {rm.name}
+                              </div>
+                              <div
+                                className="font-mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--text-muted)",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {rm.author} · v{rm.version} · {formatBytes(rm.size_bytes)}
+                              </div>
                             </div>
                           </div>
 
@@ -852,36 +874,12 @@ export function HorizonModsView({
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                        {m.icon_data_url ? (
-                          <img
-                            src={m.icon_data_url}
-                            alt=""
-                            style={{
-                              width: 36,
-                              height: 36,
-                              borderRadius: 9,
-                              objectFit: "cover",
-                              flexShrink: 0,
-                            }}
-                          />
-                        ) : (
-                          <div
-                            style={{
-                              width: 36,
-                              height: 36,
-                              borderRadius: 9,
-                              background: "rgba(var(--accent-rgb), 0.12)",
-                              border: "1px solid rgba(var(--accent-rgb), 0.25)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              color: "var(--accent)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Package size={16} />
-                          </div>
-                        )}
+                        <ModIcon
+                          src={m.icon_data_url || remoteIconById.get(m.id.toLowerCase())}
+                          fallbackSrc={remoteIconById.get(m.id.toLowerCase())}
+                          size={40}
+                          radius={10}
+                        />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <span style={{ fontWeight: 700, fontSize: 14, color: "#F8FAFC" }}>
@@ -1263,18 +1261,7 @@ export function HorizonModsView({
                     }}
                   >
                     <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
-                      {h.icon_url && (
-                        <img
-                          src={h.icon_url}
-                          alt=""
-                          style={{
-                            width: 42,
-                            height: 42,
-                            borderRadius: 10,
-                            objectFit: "cover",
-                          }}
-                        />
-                      )}
+                      <ModIcon src={h.icon_url} size={42} radius={10} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 700, fontSize: 13.5 }}>{h.title}</div>
                         <div
