@@ -3166,7 +3166,7 @@ fn import_discovered_build(
 
 fn main() {
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.5.2")
+        .user_agent("skyline-launcher/0.5.3")
         .pool_max_idle_per_host(16)
         .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(8))
