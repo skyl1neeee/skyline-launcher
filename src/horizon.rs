@@ -4,20 +4,23 @@ use crate::models::{Account, Instance, LaunchProgress};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x00008000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizonBuildInfo {
@@ -228,12 +231,41 @@ pub fn horizon_supports_wasm_v2(horizon_root: &Path) -> bool {
     horizon_root.join("horizon-wasm-std.wasm").is_file()
 }
 
+fn file_len_and_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn prepare_stamp_signature(horizon_root: &Path, mc_version: &str) -> Option<String> {
+    let prep = file_len_and_mtime_nanos(&horizon_root.join("horizon-prepare.exe"))?;
+    let res_dir = horizon_root.join(".local").join("horizon-client").join(mc_version);
+    let res = file_len_and_mtime_nanos(&res_dir.join("horizon-resources.json"))
+        .or_else(|| file_len_and_mtime_nanos(&res_dir.join("registries.json")))?;
+    Some(format!("{mc_version}:{}:{}:{}:{}", prep.0, prep.1, res.0, res.1))
+}
+
 pub fn check_prepared_resources_valid(horizon_root: &Path, mc_version: &str) -> bool {
     if !has_prepared_resources(horizon_root, mc_version) {
         return false;
     }
     // Only modern Horizon builds (Nightly / WASM v2) support `--check` on horizon-prepare.exe
     if horizon_supports_wasm_v2(horizon_root) {
+        let stamp_path = horizon_root.join(".skyline-prepare-ok");
+        let current_sig = prepare_stamp_signature(horizon_root, mc_version);
+        if let Some(ref sig) = current_sig {
+            if std::fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == sig)
+            {
+                return true;
+            }
+        }
         let prepare_exe = horizon_root.join("horizon-prepare.exe");
         if prepare_exe.is_file() {
             let mut cmd = std::process::Command::new(&prepare_exe);
@@ -245,8 +277,14 @@ pub fn check_prepared_resources_valid(horizon_root: &Path, mc_version: &str) -> 
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            return cmd.status().is_ok_and(|s| s.success());
+            cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+            let ok = cmd.status().is_ok_and(|s| s.success());
+            if ok {
+                if let Some(sig) = current_sig {
+                    let _ = std::fs::write(&stamp_path, sig);
+                }
+            }
+            return ok;
         }
     }
     true
@@ -1095,15 +1133,65 @@ fn extract_hmod_icon_data_url(
     None
 }
 
+type CachedHmodMeta = (String, String, String, String, String, Option<String>);
+type HmodCacheKey = (PathBuf, u64, u128);
+
+fn hmod_manifest_cache() -> &'static Mutex<HashMap<HmodCacheKey, Option<CachedHmodMeta>>> {
+    static CACHE: OnceLock<Mutex<HashMap<HmodCacheKey, Option<CachedHmodMeta>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn zip_icon_cache() -> &'static Mutex<HashMap<HmodCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<HmodCacheKey, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn extract_zip_icon_data_url(path: &Path) -> Option<String> {
+    if let Some((len, mtime)) = file_len_and_mtime_nanos(path) {
+        let key = (path.to_path_buf(), len, mtime);
+        if let Ok(guard) = zip_icon_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let icon = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| zip::ZipArchive::new(file).ok())
+            .and_then(|mut zip| extract_hmod_icon_data_url(&mut zip, None));
+        if let Ok(mut guard) = zip_icon_cache().lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(key, icon.clone());
+        }
+        return icon;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     extract_hmod_icon_data_url(&mut zip, None)
 }
 
-fn parse_hmod_zip_manifest(
-    path: &Path,
-) -> Option<(String, String, String, String, String, Option<String>)> {
+fn parse_hmod_zip_manifest(path: &Path) -> Option<CachedHmodMeta> {
+    if let Some((len, mtime)) = file_len_and_mtime_nanos(path) {
+        let key = (path.to_path_buf(), len, mtime);
+        if let Ok(guard) = hmod_manifest_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let parsed = parse_hmod_zip_manifest_uncached(path);
+        if let Ok(mut guard) = hmod_manifest_cache().lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(key, parsed.clone());
+        }
+        return parsed;
+    }
+    parse_hmod_zip_manifest_uncached(path)
+}
+
+fn parse_hmod_zip_manifest_uncached(path: &Path) -> Option<CachedHmodMeta> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let txt = {
@@ -1432,9 +1520,24 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
     out
 }
 
+fn horizon_index_cache(
+) -> &'static tokio::sync::Mutex<Option<(Instant, String, Vec<HorizonRemoteMod>)>> {
+    static CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, String, Vec<HorizonRemoteMod>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
 pub async fn fetch_horizon_mod_index(client: &Client) -> Result<Vec<HorizonRemoteMod>, String> {
     let index_url = std::env::var("HORIZON_MOD_INDEX")
         .unwrap_or_else(|_| DEFAULT_HORIZON_MOD_INDEX.to_string());
+    {
+        let guard = horizon_index_cache().lock().await;
+        if let Some((fetched_at, cached_url, mods)) = guard.as_ref() {
+            if cached_url == &index_url && fetched_at.elapsed() < Duration::from_secs(300) {
+                return Ok(mods.clone());
+            }
+        }
+    }
     let resp = client
         .get(&index_url)
         .timeout(std::time::Duration::from_secs(12))
@@ -1448,7 +1551,12 @@ pub async fn fetch_horizon_mod_index(client: &Client) -> Result<Vec<HorizonRemot
         .json()
         .await
         .map_err(|e| format!("Ошибка разбора индекса модов Horizon: {e}"))?;
-    Ok(parse_horizon_index_json(&v))
+    let parsed = parse_horizon_index_json(&v);
+    {
+        let mut guard = horizon_index_cache().lock().await;
+        *guard = Some((Instant::now(), index_url, parsed.clone()));
+    }
+    Ok(parsed)
 }
 
 pub async fn get_horizon_mods_state(
@@ -1645,8 +1753,12 @@ pub fn ensure_horizon_graphics_responsive(inst_dir: &Path) {
     let mut changed = false;
     let mut lines: Vec<String> = Vec::new();
     for line in txt.lines() {
-        if line.trim() == "framePacing:efficient" {
+        let trimmed = line.trim();
+        if trimmed == "framePacing:efficient" {
             lines.push("framePacing:precise".to_string());
+            changed = true;
+        } else if trimmed == "gpuCulling:false" {
+            lines.push("gpuCulling:true".to_string());
             changed = true;
         } else {
             lines.push(line.to_string());
@@ -1661,83 +1773,189 @@ pub fn ensure_horizon_graphics_responsive(inst_dir: &Path) {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod win_wakeup {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    type Hwnd = *mut c_void;
-    type Bool = i32;
-
-    const WM_NULL: u32 = 0x0000;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumWindows(
-            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
-            lparam: isize,
-        ) -> Bool;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-        fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn IsHungAppWindow(hwnd: Hwnd) -> Bool;
-        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
+/// Removes stale duplicate `.horizon-cache/mod-content/<old-hash>` directories and
+/// obsolete `behaviours-v2.bin` when `behaviours-v3.bin` exists, reducing disk/AV overhead
+/// without touching active caches, saves, mods, or settings.
+pub fn prune_stale_horizon_cache(inst_dir: &Path) {
+    let cache_dir = inst_dir.join(".horizon-cache");
+    if !cache_dir.is_dir() {
+        return;
     }
-
-    struct EnumState {
-        target_pid: u32,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
-        unsafe {
-            let state = &*(lparam as *const EnumState);
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == state.target_pid
-                && IsWindowVisible(hwnd) != 0
-                && IsIconic(hwnd) == 0
-                && IsHungAppWindow(hwnd) == 0
-            {
-                // Send only non-invalidating WM_NULL to wake winit's MsgWaitForMultipleObjects
-                // without triggering WM_PAINT / Vulkan swapchain rebuilds.
-                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-            }
-            1
+    if cache_dir.join("behaviours-v3.bin").is_file() {
+        let old_v2 = cache_dir.join("behaviours-v2.bin");
+        if old_v2.is_file() {
+            let _ = std::fs::remove_file(old_v2);
         }
     }
 
-    /// Gently nudges Horizon's visible window message loop with WM_NULL once rendering
-    /// and world resources are fully ready, preventing world-create/exit stalls without
-    /// interfering with startup Vulkan initialization.
-    pub fn spawn_horizon_redraw_watchdog(
-        pid: u32,
-        stop: Arc<AtomicBool>,
-        ready: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let state = EnumState { target_pid: pid };
-            let ptr = (&state as *const EnumState) as isize;
-            let mut ready_since: Option<std::time::Instant> = None;
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(350));
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if !ready.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let since = *ready_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed().as_millis() < 2000 {
-                    continue;
-                }
-                unsafe {
-                    let _ = EnumWindows(enum_proc, ptr);
+    let mod_content = cache_dir.join("mod-content");
+    let Ok(rd) = std::fs::read_dir(&mod_content) else {
+        return;
+    };
+    let mut dirs: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let p = ent.path();
+        let used_marker = mod_content.join(format!("{}.used", ent.file_name().to_string_lossy()));
+        let mtime = std::fs::metadata(&used_marker)
+            .or_else(|_| ent.metadata())
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        dirs.push((p, mtime));
+    }
+    if dirs.len() <= 1 {
+        return;
+    }
+    dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (stale_dir, _) in dirs.into_iter().skip(1) {
+        if let Some(name) = stale_dir.file_name().and_then(|s| s.to_str()) {
+            let _ = std::fs::remove_file(mod_content.join(format!("{name}.lock")));
+            let _ = std::fs::remove_file(mod_content.join(format!("{name}.used")));
+        }
+        let _ = std::fs::remove_dir_all(&stale_dir);
+    }
+}
+
+/// Pre-warms OS filesystem page cache for Horizon's prepared data & item/registry files
+/// so `load-items` and `world-rest-loader` do not stall on cold disk I/O during
+/// `waiting for world resources`.
+pub fn prewarm_horizon_resources_cache(inst_dir: &Path, res_path: &Path) {
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    // Priority 1: Prepared Horizon data files (~215 MB total: horizon-data.bin,
+    // gameplay-facts.json, facts.json, *.nbt, items.json, registries.json, worldgen/*.json).
+    // Must be warmed BEFORE .horizon-cache/mod-content or wasm so they are never crowded out.
+    if let Ok(rd) = std::fs::read_dir(res_path) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("bin")
+                            || e.eq_ignore_ascii_case("nbt")
+                            || e.eq_ignore_ascii_case("json")
+                    })
+            {
+                files.push(p);
+            }
+        }
+    }
+
+    for sub in ["worldgen", "biome-parameters"] {
+        if let Ok(rd) = std::fs::read_dir(res_path.join(sub)) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    files.push(p);
                 }
             }
-        })
+        }
     }
+
+    // Priority 2: Compact Horizon runtime caches + active packs/mods.
+    let cache_dir = inst_dir.join(".horizon-cache");
+    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(cache_dir.join("resourcepacks")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(inst_dir.join("resourcepacks")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                files.push(p);
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(inst_dir.join("horizon-mods")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+
+    // Priority 3: Item definitions & models.
+    for sub in ["assets/minecraft/items", "assets/minecraft/models/item"] {
+        if let Ok(rd) = std::fs::read_dir(res_path.join(sub)) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return;
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let total_bytes = std::sync::atomic::AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    const MAX_BYTES: usize = 300 * 1024 * 1024;
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
+    let worker_count = files.len().min(max_workers);
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    if Instant::now() >= deadline
+                        || total_bytes.load(Ordering::Relaxed) >= MAX_BYTES
+                    {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = files.get(idx) else {
+                        break;
+                    };
+                    let Ok(mut f) = std::fs::File::open(path) else {
+                        continue;
+                    };
+                    while let Ok(n) = f.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if total_bytes.fetch_add(n, Ordering::Relaxed) + n >= MAX_BYTES
+                            || Instant::now() >= deadline
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Launches Horizon (Rust Minecraft) cleanly inside `instance` working folder with prepared resources.
@@ -1779,6 +1997,67 @@ fn build_horizon_client_args(res_path: &Path, instance: &Instance, account: &Acc
     args
 }
 
+fn reset_horizon_fullscreen_after_hang(inst_dir: &Path) -> bool {
+    let path = inst_dir.join("options.txt");
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in txt.lines() {
+        if line.trim() == "fullscreen:true" {
+            lines.push("fullscreen:false".to_string());
+            changed = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if changed {
+        let mut out = lines.join("\n");
+        if txt.ends_with('\n') || !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let _ = std::fs::write(&path, out);
+    }
+    changed
+}
+
+const HORIZON_WIN_APP_HANG_EXIT_CODE: i32 = -805306369;
+const MAX_HORIZON_STARTUP_ATTEMPTS: usize = 3;
+
+fn should_auto_retry_horizon_startup(
+    attempt: usize,
+    max_attempts: usize,
+    reached_first_frame: bool,
+    stalled_in_startup: bool,
+    exit_code: Option<i32>,
+) -> bool {
+    attempt < max_attempts
+        && !reached_first_frame
+        && (stalled_in_startup || exit_code == Some(HORIZON_WIN_APP_HANG_EXIT_CODE))
+}
+
+fn observe_horizon_startup_line(
+    line: &str,
+    waiting_since: &Mutex<Option<Instant>>,
+    last_output_at: &Mutex<Instant>,
+) {
+    if line.trim().is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if let Ok(mut g) = last_output_at.lock() {
+        *g = now;
+    }
+    if line.to_lowercase().contains("waiting for world resources") {
+        if let Ok(mut g) = waiting_since.lock() {
+            if g.is_none() {
+                *g = Some(now);
+            }
+        }
+    }
+}
+
 fn emit_horizon_stage(t: &Sender<LaunchProgress>, line: &str, ready: &AtomicBool) {
     let lower = line.to_lowercase();
     if lower.contains("wasm mods loaded") {
@@ -1792,14 +2071,15 @@ fn emit_horizon_stage(t: &Sender<LaunchProgress>, line: &str, ready: &AtomicBool
         let _ = t.send(LaunchProgress::Stage(
             "Загрузка игровых ресурсов Horizon...".to_string(),
         ));
+    } else if lower.contains("world renderer ready") {
+        let _ = t.send(LaunchProgress::Stage(
+            "Рендерер готов, загрузка ресурсов мира...".to_string(),
+        ));
     } else if lower.contains("horizon renderer:") {
         let _ = t.send(LaunchProgress::Stage(
             "Инициализация Vulkan / GPU рендера...".to_string(),
         ));
-    } else if lower.contains("world renderer ready")
-        || lower.contains("first frame")
-        || lower.contains("world resources joined")
-    {
+    } else if lower.contains("horizon: first frame") || lower.contains("world resources joined") {
         ready.store(true, Ordering::Relaxed);
         let _ = t.send(LaunchProgress::Stage("Horizon Rust запущен!".to_string()));
     }
@@ -1934,38 +2214,51 @@ pub async fn launch_horizon_instance(
         }
     };
 
-    if supports_wasm_v2 {
-        // Ensure migrated WASM mods (zoom, fps_overlay, keystrokes) are installed & enabled per horizon-extras
-        sync_migrated_horizon_mods(client, &inst_dir, &extras, Some(&tx)).await;
-    }
+    send(LaunchProgress::Stage(
+        "Подготовка и прогрев ресурсов Horizon...".to_string(),
+    ));
+    let prewarm_inst = inst_dir.clone();
+    let prewarm_res = res_path.clone();
+    let prewarm_task = tokio::task::spawn_blocking(move || {
+        prune_stale_horizon_cache(&prewarm_inst);
+        prewarm_horizon_resources_cache(&prewarm_inst, &prewarm_res);
+    });
+    let prep_task = async {
+        if supports_wasm_v2 {
+            // Ensure migrated WASM mods (zoom, fps_overlay, keystrokes) are installed & enabled per horizon-extras
+            sync_migrated_horizon_mods(client, &inst_dir, &extras, Some(&tx)).await;
+        }
 
-    // Write player name & apply custom/remote skin into Horizon's prepared player textures + pack
-    crate::skins::prepare_skin_for_launch(
-        client,
-        &data_dir,
-        &inst_dir,
-        &account,
-        mc_ver,
-        true,
-        Some(&res_path),
-        Some(&tx),
-    )
-    .await;
+        // Write player name & apply custom/remote skin into Horizon's prepared player textures + pack
+        crate::skins::prepare_skin_for_launch(
+            client,
+            &data_dir,
+            &inst_dir,
+            &account,
+            mc_ver,
+            true,
+            Some(&res_path),
+            Some(&tx),
+        )
+        .await;
 
-    if let Err(err) = crate::splash::apply_skyline_splash_to_instance(
-        &inst_dir,
-        mc_ver,
-        true,
-        Some(&res_path),
-    ) {
-        send(LaunchProgress::Log(format!(
-            "[Оформление] Предупреждение: не удалось применить заставку Skyline: {err}"
-        )));
-    } else {
-        send(LaunchProgress::Log(
-            "[Оформление] Применена кастомная заставка загрузки Skyline Launcher.".to_string(),
-        ));
-    }
+        if let Err(err) = crate::splash::apply_skyline_splash_to_instance(
+            &inst_dir,
+            mc_ver,
+            true,
+            Some(&res_path),
+        ) {
+            send(LaunchProgress::Log(format!(
+                "[Оформление] Предупреждение: не удалось применить заставку Skyline: {err}"
+            )));
+        } else {
+            send(LaunchProgress::Log(
+                "[Оформление] Применена кастомная заставка загрузки Skyline Launcher.".to_string(),
+            ));
+        }
+    };
+    let (prewarm_res_join, _) = tokio::join!(prewarm_task, prep_task);
+    let _ = prewarm_res_join;
 
     send(LaunchProgress::Stage(
         "Запуск Horizon (Minecraft на Rust)...".to_string(),
@@ -1978,106 +2271,211 @@ pub async fn launch_horizon_instance(
     )));
 
     let args = build_horizon_client_args(&res_path, &instance, &account);
+    let started_sent = Arc::new(AtomicBool::new(false));
 
-    let inst_clone = inst_dir.clone();
-    let tx_clone = tx.clone();
+    for attempt in 1..=MAX_HORIZON_STARTUP_ATTEMPTS {
+        let client_exe_run = client_exe.clone();
+        let inst_clone = inst_dir.clone();
+        let tx_clone = tx.clone();
+        let args_run = args.clone();
+        let started_flag = started_sent.clone();
 
-    let (status, tail) =
-        tokio::task::spawn_blocking(move || -> Result<(std::process::ExitStatus, String), String> {
-            let mut cmd = std::process::Command::new(&client_exe);
-            cmd.current_dir(&inst_clone)
-                .env("HORIZON_MOD_INDEX", DEFAULT_HORIZON_MOD_INDEX)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+        let (status, tail, reached_first_frame, stalled_in_startup) =
+            tokio::task::spawn_blocking(
+                move || -> Result<(std::process::ExitStatus, String, bool, bool), String> {
+                    let mut cmd = std::process::Command::new(&client_exe_run);
+                    cmd.current_dir(&inst_clone)
+                        .env("HORIZON_MOD_INDEX", DEFAULT_HORIZON_MOD_INDEX)
+                        .args(&args_run)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
 
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+                    #[cfg(target_os = "windows")]
+                    cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
 
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
-            let _ = tx_clone.send(LaunchProgress::Started);
-            let watchdog_stop = Arc::new(AtomicBool::new(false));
-            let watchdog_ready = Arc::new(AtomicBool::new(false));
-            #[cfg(target_os = "windows")]
-            let watchdog_h = Some(win_wakeup::spawn_horizon_redraw_watchdog(
-                child.id(),
-                watchdog_stop.clone(),
-                watchdog_ready.clone(),
+                    let mut child = cmd
+                        .spawn()
+                        .map_err(|e| format!("Не удалось запустить horizon-client.exe: {e}"))?;
+                    let spawn_started = Instant::now();
+                    let reached_first_frame_flag = Arc::new(AtomicBool::new(false));
+                    let recent_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let waiting_since = Arc::new(Mutex::new(None::<Instant>));
+                    let last_output_at = Arc::new(Mutex::new(spawn_started));
+
+                    let out_h = child.stdout.take().map(|out| {
+                        let t = tx_clone.clone();
+                        let rec = recent_lines.clone();
+                        let rdy = reached_first_frame_flag.clone();
+                        let wait_ref = waiting_since.clone();
+                        let out_ref = last_output_at.clone();
+                        let st_ref = started_flag.clone();
+                        std::thread::spawn(move || {
+                            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                                observe_horizon_startup_line(&line, &wait_ref, &out_ref);
+                                emit_horizon_stage(&t, &line, &rdy);
+                                if rdy.load(Ordering::Relaxed)
+                                    && !st_ref.swap(true, Ordering::SeqCst)
+                                {
+                                    let _ = t.send(LaunchProgress::Started);
+                                }
+                                let _ = t.send(LaunchProgress::Log(line.clone()));
+                                if !line.trim().is_empty() {
+                                    if let Ok(mut g) = rec.lock() {
+                                        g.push(line);
+                                        if g.len() > 8 {
+                                            g.remove(0);
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    });
+                    let err_h = child.stderr.take().map(|err| {
+                        let t = tx_clone.clone();
+                        let rec = recent_lines.clone();
+                        let rdy = reached_first_frame_flag.clone();
+                        let wait_ref = waiting_since.clone();
+                        let out_ref = last_output_at.clone();
+                        let st_ref = started_flag.clone();
+                        std::thread::spawn(move || {
+                            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                                observe_horizon_startup_line(&line, &wait_ref, &out_ref);
+                                emit_horizon_stage(&t, &line, &rdy);
+                                if rdy.load(Ordering::Relaxed)
+                                    && !st_ref.swap(true, Ordering::SeqCst)
+                                {
+                                    let _ = t.send(LaunchProgress::Started);
+                                }
+                                let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
+                                if !line.trim().is_empty() {
+                                    if let Ok(mut g) = rec.lock() {
+                                        g.push(line);
+                                        if g.len() > 8 {
+                                            g.remove(0);
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    });
+
+                    let mut stalled_in_startup = false;
+                    let st = loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break status,
+                            Ok(None) => {
+                                if !reached_first_frame_flag.load(Ordering::Relaxed) {
+                                    let wait_opt = waiting_since.lock().ok().and_then(|g| *g);
+                                    let last_out = last_output_at
+                                        .lock()
+                                        .map(|g| *g)
+                                        .unwrap_or(spawn_started);
+
+                                    let waiting_stalled = wait_opt.is_some_and(|w| {
+                                        w.elapsed() >= Duration::from_secs(15)
+                                            && last_out.elapsed() >= Duration::from_secs(12)
+                                    });
+                                    let pre_frame_stalled = spawn_started.elapsed()
+                                        >= Duration::from_secs(25)
+                                        && last_out.elapsed() >= Duration::from_secs(15);
+
+                                    if waiting_stalled || pre_frame_stalled {
+                                        stalled_in_startup = true;
+                                        let _ = child.kill();
+                                        break child.wait().map_err(|e| {
+                                            format!("Ошибка завершения зависшего процесса Horizon: {e}")
+                                        })?;
+                                    }
+
+                                    // Fallback for older Horizon builds (v0.2.97) that do not log
+                                    // "waiting for world resources" or "horizon: first frame".
+                                    if wait_opt.is_none()
+                                        && spawn_started.elapsed() >= Duration::from_secs(6)
+                                        && !started_flag.swap(true, Ordering::SeqCst)
+                                    {
+                                        let _ = tx_clone.send(LaunchProgress::Started);
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            Err(e) => return Err(format!("Ошибка процесса Horizon: {e}")),
+                        }
+                    };
+
+                    if let Some(h) = out_h {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_h {
+                        let _ = h.join();
+                    }
+                    let reached = reached_first_frame_flag.load(Ordering::Relaxed);
+                    let tail = recent_lines
+                        .lock()
+                        .map(|g| g.join(" | "))
+                        .unwrap_or_default();
+                    Ok((st, tail, reached, stalled_in_startup))
+                },
+            )
+            .await
+            .map_err(|e| format!("Ошибка задачи Horizon: {e}"))??;
+
+        if status.success() {
+            return Ok(());
+        }
+
+        if should_auto_retry_horizon_startup(
+            attempt,
+            MAX_HORIZON_STARTUP_ATTEMPTS,
+            reached_first_frame,
+            stalled_in_startup,
+            status.code(),
+        ) {
+            reset_horizon_fullscreen_after_hang(&inst_dir);
+            if attempt == 2 {
+                let rp_cache = inst_dir.join(".horizon-cache").join("resourcepacks");
+                if rp_cache.exists() {
+                    let _ = std::fs::remove_dir_all(&rp_cache);
+                }
+            }
+            send(LaunchProgress::Log(format!(
+                "[Horizon] Повторная инициализация после зависания загрузки ресурсов (попытка {attempt}/{MAX_HORIZON_STARTUP_ATTEMPTS})..."
+            )));
+            send(LaunchProgress::Stage(format!(
+                "Повторный запуск Horizon ({}/{MAX_HORIZON_STARTUP_ATTEMPTS})...",
+                attempt + 1
+            )));
+            let prewarm_inst = inst_dir.clone();
+            let prewarm_res = res_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                prewarm_horizon_resources_cache(&prewarm_inst, &prewarm_res);
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            continue;
+        }
+
+        if status.code() == Some(HORIZON_WIN_APP_HANG_EXIT_CODE) && !reached_first_frame {
+            let reset_fs = reset_horizon_fullscreen_after_hang(&inst_dir);
+            let extra = if reset_fs {
+                "Полноэкранный режим сброшен в оконный для безопасного старта"
+            } else {
+                "Кэш ресурсов уже частично прогрет"
+            };
+            return Err(format!(
+                "Windows закрыла окно Horizon из-за долгой первичной сборки кэша ресурсов (-805306369); {extra} — нажмите «Играть» ещё раз. Детали: {tail}"
             ));
-            #[cfg(not(target_os = "windows"))]
-            let watchdog_h: Option<std::thread::JoinHandle<()>> = None;
-            let recent_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-
-            let out_h = child.stdout.take().map(|out| {
-                let t = tx_clone.clone();
-                let rec = recent_lines.clone();
-                let rdy = watchdog_ready.clone();
-                std::thread::spawn(move || {
-                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                        emit_horizon_stage(&t, &line, &rdy);
-                        let _ = t.send(LaunchProgress::Log(line.clone()));
-                        if !line.trim().is_empty() {
-                            if let Ok(mut g) = rec.lock() {
-                                g.push(line);
-                                if g.len() > 8 {
-                                    g.remove(0);
-                                }
-                            }
-                        }
-                    }
-                })
-            });
-            let err_h = child.stderr.take().map(|err| {
-                let t = tx_clone;
-                let rec = recent_lines.clone();
-                let rdy = watchdog_ready;
-                std::thread::spawn(move || {
-                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                        emit_horizon_stage(&t, &line, &rdy);
-                        let _ = t.send(LaunchProgress::Log(format!("[STDERR] {line}")));
-                        if !line.trim().is_empty() {
-                            if let Ok(mut g) = rec.lock() {
-                                g.push(line);
-                                if g.len() > 8 {
-                                    g.remove(0);
-                                }
-                            }
-                        }
-                    }
-                })
-            });
-            let st = child
-                .wait()
-                .map_err(|e| format!("Ошибка процесса Horizon: {e}"))?;
-            watchdog_stop.store(true, Ordering::Relaxed);
-            if let Some(h) = watchdog_h {
-                let _ = h.join();
-            }
-            if let Some(h) = out_h {
-                let _ = h.join();
-            }
-            if let Some(h) = err_h {
-                let _ = h.join();
-            }
-            let tail = recent_lines
-                .lock()
-                .map(|g| g.join(" | "))
-                .unwrap_or_default();
-            Ok((st, tail))
-        })
-        .await
-        .map_err(|e| format!("Ошибка задачи Horizon: {e}"))??;
-
-    if status.success() {
-        Ok(())
-    } else if tail.is_empty() {
-        Err(format!("Horizon завершился с кодом {:?}", status.code()))
-    } else {
-        Err(format!("Horizon завершился с кодом {:?}: {tail}", status.code()))
+        } else if tail.is_empty() {
+            return Err(format!("Horizon завершился с кодом {:?}", status.code()));
+        } else {
+            return Err(format!(
+                "Horizon завершился с кодом {:?}: {tail}",
+                status.code()
+            ));
+        }
     }
+
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -2140,12 +2538,15 @@ mod tests {
         let path = tmp.join("horizon-graphics.txt");
         std::fs::write(
             &path,
-            "presentMode:auto\nframePacing:efficient\ntargetFps:60\n",
+            "presentMode:auto\nframePacing:efficient\ngpuCulling:false\ntargetFps:60\n",
         )
         .unwrap();
         ensure_horizon_graphics_responsive(&tmp);
         let updated = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(updated, "presentMode:auto\nframePacing:precise\ntargetFps:60\n");
+        assert_eq!(
+            updated,
+            "presentMode:auto\nframePacing:precise\ngpuCulling:true\ntargetFps:60\n"
+        );
 
         let off_tmp = std::env::temp_dir().join(format!("skyline-hgoff-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&off_tmp).unwrap();
@@ -2248,6 +2649,163 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn emit_stage_delays_ready_until_actual_first_frame_or_world_join() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ready = AtomicBool::new(false);
+
+        emit_horizon_stage(&tx, "Horizon renderer: acquiring the first frame", &ready);
+        assert!(!ready.load(Ordering::Relaxed));
+
+        emit_horizon_stage(&tx, "Horizon renderer: presenting the first frame", &ready);
+        assert!(!ready.load(Ordering::Relaxed));
+
+        emit_horizon_stage(&tx, "Horizon: world renderer ready after 2853 ms", &ready);
+        assert!(!ready.load(Ordering::Relaxed));
+
+        emit_horizon_stage(&tx, "Horizon: waiting for world resources", &ready);
+        assert!(!ready.load(Ordering::Relaxed));
+
+        emit_horizon_stage(&tx, "Horizon: world resources joined after 318 ms", &ready);
+        assert!(ready.load(Ordering::Relaxed));
+
+        let ready2 = AtomicBool::new(false);
+        emit_horizon_stage(&tx, "Horizon: first frame after 544 ms", &ready2);
+        assert!(ready2.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn resets_fullscreen_only_when_true() {
+        let tmp = std::env::temp_dir().join(format!("skyline-fs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let opt = tmp.join("options.txt");
+        std::fs::write(&opt, "maxFps:260\nfullscreen:true\ngamma:0.5\n").unwrap();
+
+        assert!(reset_horizon_fullscreen_after_hang(&tmp));
+        let updated = std::fs::read_to_string(&opt).unwrap();
+        assert_eq!(updated, "maxFps:260\nfullscreen:false\ngamma:0.5\n");
+        assert!(!reset_horizon_fullscreen_after_hang(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prunes_stale_horizon_cache_keeping_newest_mod_content() {
+        let tmp = std::env::temp_dir().join(format!("skyline-prune-{}", uuid::Uuid::new_v4().simple()));
+        let mc_dir = tmp.join(".horizon-cache").join("mod-content");
+        std::fs::create_dir_all(mc_dir.join("oldhash")).unwrap();
+        std::fs::create_dir_all(mc_dir.join("newhash")).unwrap();
+        std::fs::write(tmp.join(".horizon-cache").join("behaviours-v2.bin"), b"old").unwrap();
+        std::fs::write(tmp.join(".horizon-cache").join("behaviours-v3.bin"), b"new").unwrap();
+        std::fs::write(mc_dir.join("oldhash.used"), b"1").unwrap();
+        std::fs::write(mc_dir.join("oldhash.lock"), b"").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(mc_dir.join("newhash.used"), b"2").unwrap();
+        std::fs::write(mc_dir.join("newhash.lock"), b"").unwrap();
+
+        prune_stale_horizon_cache(&tmp);
+
+        assert!(!tmp.join(".horizon-cache").join("behaviours-v2.bin").exists());
+        assert!(tmp.join(".horizon-cache").join("behaviours-v3.bin").is_file());
+        assert!(!mc_dir.join("oldhash").exists());
+        assert!(!mc_dir.join("oldhash.used").exists());
+        assert!(!mc_dir.join("oldhash.lock").exists());
+        assert!(mc_dir.join("newhash").is_dir());
+        assert!(mc_dir.join("newhash.used").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prewarms_horizon_cache_safely_on_empty_and_populated_dirs() {
+        let tmp = std::env::temp_dir().join(format!("skyline-prewarm-{}", uuid::Uuid::new_v4().simple()));
+        let inst = tmp.join("inst");
+        let res = tmp.join("res");
+        std::fs::create_dir_all(inst.join(".horizon-cache").join("wasm")).unwrap();
+        std::fs::create_dir_all(inst.join(".horizon-cache").join("resourcepacks")).unwrap();
+        std::fs::create_dir_all(inst.join("resourcepacks")).unwrap();
+        std::fs::create_dir_all(res.join("assets/minecraft/items")).unwrap();
+        std::fs::create_dir_all(res.join("worldgen")).unwrap();
+        std::fs::write(inst.join(".horizon-cache").join("registry-v1.bin"), b"test-bin").unwrap();
+        std::fs::write(
+            inst.join(".horizon-cache").join("resourcepacks").join("test.bin"),
+            b"rp-bin",
+        )
+        .unwrap();
+        std::fs::write(inst.join("resourcepacks").join("test.zip"), b"zip").unwrap();
+        std::fs::write(res.join("horizon-data.bin"), b"data-bin").unwrap();
+        std::fs::write(res.join("horizon-resources.json"), b"{}").unwrap();
+        std::fs::write(res.join("worldgen").join("settings.json"), b"{}").unwrap();
+        std::fs::write(res.join("assets/minecraft/items/stone.json"), b"{}").unwrap();
+
+        prewarm_horizon_resources_cache(&inst, &res);
+        prewarm_horizon_resources_cache(&tmp.join("missing-inst"), &tmp.join("missing-res"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_retry_decision_only_triggers_before_first_frame_on_hang_or_stall() {
+        assert!(should_auto_retry_horizon_startup(
+            1,
+            3,
+            false,
+            false,
+            Some(HORIZON_WIN_APP_HANG_EXIT_CODE)
+        ));
+        assert!(should_auto_retry_horizon_startup(
+            2,
+            3,
+            false,
+            true,
+            Some(1)
+        ));
+        assert!(!should_auto_retry_horizon_startup(
+            3,
+            3,
+            false,
+            true,
+            Some(HORIZON_WIN_APP_HANG_EXIT_CODE)
+        ));
+        assert!(!should_auto_retry_horizon_startup(
+            1,
+            3,
+            true,
+            true,
+            Some(HORIZON_WIN_APP_HANG_EXIT_CODE)
+        ));
+        assert!(!should_auto_retry_horizon_startup(
+            1,
+            3,
+            false,
+            false,
+            Some(0)
+        ));
+        assert!(!should_auto_retry_horizon_startup(
+            1,
+            3,
+            false,
+            false,
+            Some(101)
+        ));
+    }
+
+    #[test]
+    fn observe_startup_line_tracks_waiting_for_world_resources() {
+        let waiting = Mutex::new(None::<Instant>);
+        let last_out = Mutex::new(Instant::now() - Duration::from_secs(5));
+
+        observe_horizon_startup_line("Horizon: core-ready after 2183 ms", &waiting, &last_out);
+        assert!(waiting.lock().unwrap().is_none());
+
+        observe_horizon_startup_line(
+            "Horizon: waiting for world resources",
+            &waiting,
+            &last_out,
+        );
+        assert!(waiting.lock().unwrap().is_some());
+    }
+
     #[tokio::test]
     #[ignore = "Requires installed Horizon binary + Mojang download on host"]
     async fn live_horizon_prepare_and_client_smoke() {
@@ -2341,7 +2899,7 @@ mod tests {
             let mut cmd = std::process::Command::new(&client_exe);
             cmd.current_dir(&temp_inst).args(&args);
             #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
             cmd.output()
         })
         .await

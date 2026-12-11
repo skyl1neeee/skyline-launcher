@@ -630,13 +630,33 @@ pub async fn prepare_skin_for_launch(
         && (account.kind == AccountKind::ElyBy || (is_horizon && account.kind == AccountKind::Microsoft))
     {
         let cache_file = skins_dir(data_dir).join(format!("{}-remote-cache.png", account.id));
-        if let Ok((bytes, variant)) = fetch_skin_for_account(client, account).await {
-            let _ = std::fs::create_dir_all(skins_dir(data_dir));
-            let _ = std::fs::write(&cache_file, &bytes);
-            skin_data = Some((bytes, variant));
-        } else if let Ok(bytes) = std::fs::read(&cache_file) {
-            if validate_skin_png(&bytes).is_ok() {
-                skin_data = Some((bytes, "classic".to_string()));
+        let fresh_cached = std::fs::metadata(&cache_file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(6 * 3600));
+        if fresh_cached {
+            if let Ok(bytes) = std::fs::read(&cache_file) {
+                if validate_skin_png(&bytes).is_ok() {
+                    let variant = account
+                        .skin_variant
+                        .as_deref()
+                        .map(normalize_skin_variant)
+                        .unwrap_or("classic")
+                        .to_string();
+                    skin_data = Some((bytes, variant));
+                }
+            }
+        }
+        if skin_data.is_none() {
+            if let Ok((bytes, variant)) = fetch_skin_for_account(client, account).await {
+                let _ = std::fs::create_dir_all(skins_dir(data_dir));
+                let _ = std::fs::write(&cache_file, &bytes);
+                skin_data = Some((bytes, variant));
+            } else if let Ok(bytes) = std::fs::read(&cache_file) {
+                if validate_skin_png(&bytes).is_ok() {
+                    skin_data = Some((bytes, "classic".to_string()));
+                }
             }
         }
     }
@@ -704,9 +724,9 @@ pub fn apply_skin_pack_to_instance(
 
         if is_horizon {
             // Keep horizon-player.txt strictly in `name:<username>` format expected by horizon-client.exe offline_name.rs
-            let _ = std::fs::write(
-                inst_dir.join("horizon-player.txt"),
-                format!("name:{username}\n"),
+            let _ = write_bytes_if_changed(
+                &inst_dir.join("horizon-player.txt"),
+                format!("name:{username}\n").as_bytes(),
             );
             if let Some(res_path) = horizon_res_path {
                 patch_horizon_player_textures(res_path, Some(png_bytes));
@@ -720,9 +740,9 @@ pub fn apply_skin_pack_to_instance(
 
         if is_horizon {
             let _ = std::fs::remove_file(inst_dir.join("skin.png"));
-            let _ = std::fs::write(
-                inst_dir.join("horizon-player.txt"),
-                format!("name:{username}\n"),
+            let _ = write_bytes_if_changed(
+                &inst_dir.join("horizon-player.txt"),
+                format!("name:{username}\n").as_bytes(),
             );
             if let Some(res_path) = horizon_res_path {
                 patch_horizon_player_textures(res_path, None);
@@ -766,10 +786,12 @@ fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
                     let _ = std::fs::copy(&target, &backup);
                 }
                 if target.parent().is_some_and(|p| p.exists()) {
-                    let _ = std::fs::write(&target, png_bytes);
+                    let _ = write_bytes_if_changed(&target, png_bytes);
                 }
             } else if backup.is_file() {
-                let _ = std::fs::copy(&backup, &target);
+                if let Ok(orig) = std::fs::read(&backup) {
+                    let _ = write_bytes_if_changed(&target, &orig);
+                }
             }
         }
     }
@@ -778,20 +800,35 @@ fn patch_horizon_player_textures(res_path: &Path, skin_png: Option<&[u8]>) {
     }
 }
 
+fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() == bytes.len() as u64 {
+            if let Ok(existing) = std::fs::read(path) {
+                if existing.as_slice() == bytes {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 fn write_skin_resource_pack(
     pack_path: &Path,
     png_bytes: &[u8],
     mc_version: &str,
 ) -> Result<(), String> {
-    let file = std::fs::File::create(pack_path)
-        .map_err(|e| format!("Не удалось создать {}: {e}", pack_path.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut buf = Vec::with_capacity(64 * 1024);
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
 
-    let pack_fmt = pack_format_for_mc_version(mc_version);
-    let mcmeta = format!(
-        r#"{{
+        let pack_fmt = pack_format_for_mc_version(mc_version);
+        let mcmeta = format!(
+            r#"{{
   "pack": {{
     "pack_format": {pack_fmt},
     "supported_formats": [1, 999],
@@ -800,31 +837,33 @@ fn write_skin_resource_pack(
     "description": "Skyline Launcher Custom Player Skin"
   }}
 }}"#
-    );
-    zip.start_file("pack.mcmeta", opts)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
+        );
+        zip.start_file("pack.mcmeta", opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
 
-    // Modern Minecraft (1.19.3+ and Horizon 26.3): all 9 default skins in both wide and slim folders
-    for folder in ["wide", "slim"] {
-        for name in DEFAULT_SKIN_NAMES {
-            let entry = format!("assets/minecraft/textures/entity/player/{folder}/{name}.png");
-            zip.start_file(entry, opts).map_err(|e| e.to_string())?;
+        // Modern Minecraft (1.19.3+ and Horizon 26.3): all 9 default skins in both wide and slim folders
+        for folder in ["wide", "slim"] {
+            for name in DEFAULT_SKIN_NAMES {
+                let entry = format!("assets/minecraft/textures/entity/player/{folder}/{name}.png");
+                zip.start_file(entry, opts).map_err(|e| e.to_string())?;
+                zip.write_all(png_bytes).map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Legacy Minecraft (1.6 – 1.19.2)
+        for legacy in [
+            "assets/minecraft/textures/entity/steve.png",
+            "assets/minecraft/textures/entity/alex.png",
+            "mob/char.png",
+        ] {
+            zip.start_file(legacy, opts).map_err(|e| e.to_string())?;
             zip.write_all(png_bytes).map_err(|e| e.to_string())?;
         }
-    }
 
-    // Legacy Minecraft (1.6 – 1.19.2)
-    for legacy in [
-        "assets/minecraft/textures/entity/steve.png",
-        "assets/minecraft/textures/entity/alex.png",
-        "mob/char.png",
-    ] {
-        zip.start_file(legacy, opts).map_err(|e| e.to_string())?;
-        zip.write_all(png_bytes).map_err(|e| e.to_string())?;
+        zip.finish().map_err(|e| e.to_string())?;
     }
-
-    zip.finish().map_err(|e| e.to_string())?;
+    write_bytes_if_changed(pack_path, &buf)?;
     Ok(())
 }
 
@@ -877,7 +916,7 @@ pub fn update_options_resource_packs(
 
     if !lines.is_empty() || enable {
         let out = format!("{}\n", lines.join("\n"));
-        std::fs::write(options_path, out).map_err(|e| e.to_string())?;
+        write_bytes_if_changed(options_path, out.as_bytes())?;
     }
     Ok(())
 }
@@ -1011,16 +1050,40 @@ mod tests {
         .unwrap();
 
         let png = minimal_64x64_png();
+        // Java Edition: writes skyline-skin.zip and enables it idempotently
+        apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "1.21.4", false, None).unwrap();
+        let pack_file = tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME);
+        assert!(pack_file.is_file());
+        let opts_java = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
+        assert!(opts_java.contains(SKYLINE_SKIN_PACK_ENTRY));
+        assert!(!opts_java.contains("\"file/skyline-skin.zip\"]\nincompatible"));
+
+        let m1_pack = std::fs::metadata(&pack_file).unwrap().modified().unwrap();
+        let m1_opts_java = std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "1.21.4", false, None).unwrap();
+        assert_eq!(std::fs::metadata(&pack_file).unwrap().modified().unwrap(), m1_pack);
+        assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts_java);
+
+        // Horizon Rust: writes idempotent skyline-skin.zip, enables it in options.txt, and patches prepared textures
         apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
-        assert!(tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME).is_file());
+        assert!(pack_file.is_file());
         assert_eq!(std::fs::read_to_string(tmp.join("horizon-player.txt")).unwrap(), "name:AlexTest\n");
         assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), png);
         let opts = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
         assert!(opts.contains(SKYLINE_SKIN_PACK_ENTRY));
-        assert!(!opts.contains("\"file/skyline-skin.zip\"]\nincompatible"));
+
+        let m1_steve = std::fs::metadata(wide_dir.join("steve.png")).unwrap().modified().unwrap();
+        let m1_pack_hz = std::fs::metadata(&pack_file).unwrap().modified().unwrap();
+        let m1_opts = std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
+        assert_eq!(std::fs::metadata(wide_dir.join("steve.png")).unwrap().modified().unwrap(), m1_steve);
+        assert_eq!(std::fs::metadata(&pack_file).unwrap().modified().unwrap(), m1_pack_hz);
+        assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts);
 
         apply_skin_pack_to_instance(&tmp, None, "classic", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
-        assert!(!tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME).exists());
+        assert!(!pack_file.exists());
         assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), b"orig-steve");
         let opts_after = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
         assert!(!opts_after.contains(SKYLINE_SKIN_PACK_ENTRY));

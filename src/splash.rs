@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 pub const SKYLINE_BRANDING_PACK_NAME: &str = "skyline-branding.zip";
@@ -18,13 +18,12 @@ pub fn apply_skyline_splash_to_instance(
 ) -> Result<(), String> {
     std::fs::create_dir_all(inst_dir).map_err(|e| e.to_string())?;
     let rp_dir = inst_dir.join("resourcepacks");
-    std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
-
     let pack_path = rp_dir.join(SKYLINE_BRANDING_PACK_NAME);
-    write_branding_resource_pack(&pack_path, mc_version)?;
-
     let options_path = inst_dir.join("options.txt");
-    update_options_for_branding(&options_path, mc_version)?;
+
+    std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
+    write_branding_resource_pack(&pack_path, mc_version)?;
+    update_options_for_branding(&options_path, mc_version, true)?;
 
     if is_horizon {
         if let Some(res_path) = horizon_res_path {
@@ -35,16 +34,31 @@ pub fn apply_skyline_splash_to_instance(
     Ok(())
 }
 
-fn write_branding_resource_pack(pack_path: &Path, mc_version: &str) -> Result<(), String> {
-    let file = std::fs::File::create(pack_path)
-        .map_err(|e| format!("Не удалось создать {}: {e}", pack_path.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() == bytes.len() as u64 {
+            if let Ok(existing) = std::fs::read(path) {
+                if existing.as_slice() == bytes {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
+    Ok(true)
+}
 
-    let pack_fmt = crate::skins::pack_format_for_mc_version(mc_version);
-    let mcmeta = format!(
-        r#"{{
+fn write_branding_resource_pack(pack_path: &Path, mc_version: &str) -> Result<(), String> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    {
+        let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
+
+        let pack_fmt = crate::skins::pack_format_for_mc_version(mc_version);
+        let mcmeta = format!(
+            r#"{{
   "pack": {{
     "pack_format": {pack_fmt},
     "supported_formats": [1, 999],
@@ -53,26 +67,32 @@ fn write_branding_resource_pack(pack_path: &Path, mc_version: &str) -> Result<()
     "description": "Skyline Launcher Custom Loading Screen"
   }}
 }}"#
-    );
-    zip.start_file("pack.mcmeta", opts)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
+        );
+        zip.start_file("pack.mcmeta", opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
 
-    zip.start_file("assets/minecraft/textures/gui/title/mojangstudios.png", opts)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(SKYLINE_SPLASH_WIDE_PNG)
-        .map_err(|e| e.to_string())?;
+        zip.start_file("assets/minecraft/textures/gui/title/mojangstudios.png", opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(SKYLINE_SPLASH_WIDE_PNG)
+            .map_err(|e| e.to_string())?;
 
-    zip.start_file("assets/minecraft/textures/gui/title/mojang.png", opts)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(SKYLINE_SPLASH_SQUARE_PNG)
-        .map_err(|e| e.to_string())?;
+        zip.start_file("assets/minecraft/textures/gui/title/mojang.png", opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(SKYLINE_SPLASH_SQUARE_PNG)
+            .map_err(|e| e.to_string())?;
 
-    zip.finish().map_err(|e| e.to_string())?;
+        zip.finish().map_err(|e| e.to_string())?;
+    }
+    write_bytes_if_changed(pack_path, &buf)?;
     Ok(())
 }
 
-fn update_options_for_branding(options_path: &Path, mc_version: &str) -> Result<(), String> {
+fn update_options_for_branding(
+    options_path: &Path,
+    mc_version: &str,
+    enable_pack: bool,
+) -> Result<(), String> {
     let existing = std::fs::read_to_string(options_path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
     let mut found_rp = false;
@@ -93,7 +113,9 @@ fn update_options_for_branding(options_path: &Path, mc_version: &str) -> Result<
                 packs.insert(0, "vanilla".to_string());
             }
             packs.retain(|p| p != SKYLINE_BRANDING_PACK_ENTRY && p != SKYLINE_BRANDING_PACK_NAME);
-            packs.push(pack_entry.to_string());
+            if enable_pack {
+                packs.push(pack_entry.to_string());
+            }
             let serialized =
                 serde_json::to_string(&packs).unwrap_or_else(|_| "[\"vanilla\"]".to_string());
             *line = format!("resourcePacks:{serialized}");
@@ -112,7 +134,7 @@ fn update_options_for_branding(options_path: &Path, mc_version: &str) -> Result<
         }
     }
 
-    if !found_rp {
+    if !found_rp && enable_pack {
         let packs = serde_json::to_string(&vec!["vanilla", pack_entry])
             .unwrap_or_else(|_| format!("[\"vanilla\",\"{pack_entry}\"]"));
         lines.push(format!("resourcePacks:{packs}"));
@@ -122,7 +144,8 @@ fn update_options_for_branding(options_path: &Path, mc_version: &str) -> Result<
     }
 
     let out = format!("{}\n", lines.join("\n"));
-    std::fs::write(options_path, out).map_err(|e| e.to_string())
+    write_bytes_if_changed(options_path, out.as_bytes())?;
+    Ok(())
 }
 
 fn patch_horizon_title_splash(res_path: &Path) {
@@ -154,7 +177,7 @@ fn patch_horizon_title_splash(res_path: &Path) {
                 let _ = std::fs::create_dir_all(&backup_dir);
                 let _ = std::fs::copy(&target, &backup);
             }
-            let _ = std::fs::write(&target, bytes);
+            let _ = write_bytes_if_changed(&target, bytes);
         }
     }
     if legacy_orig.exists() {
@@ -191,7 +214,8 @@ mod tests {
         )
         .unwrap();
 
-        apply_skyline_splash_to_instance(&tmp, "26.3", true, Some(&res)).unwrap();
+        // Java Edition: creates skyline-branding.zip and enables it in options.txt idempotently
+        apply_skyline_splash_to_instance(&tmp, "1.21.4", false, None).unwrap();
 
         let pack_zip = tmp.join("resourcepacks").join(SKYLINE_BRANDING_PACK_NAME);
         assert!(pack_zip.is_file());
@@ -206,6 +230,20 @@ mod tests {
         assert!(opts.contains(SKYLINE_BRANDING_PACK_ENTRY));
         assert!(opts.contains("incompatibleResourcePacks:[]"));
 
+        let m1_pack = std::fs::metadata(&pack_zip).unwrap().modified().unwrap();
+        let m1_opts = std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        apply_skyline_splash_to_instance(&tmp, "1.21.4", false, None).unwrap();
+        assert_eq!(std::fs::metadata(&pack_zip).unwrap().modified().unwrap(), m1_pack);
+        assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts);
+
+        // Horizon Rust: patches prepared title artwork directly AND keeps idempotent skyline-branding.zip
+        apply_skyline_splash_to_instance(&tmp, "26.3", true, Some(&res)).unwrap();
+        assert!(pack_zip.is_file());
+        let opts_hz = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
+        assert!(opts_hz.contains("darkMojangStudiosBackground:true"));
+        assert!(opts_hz.contains(SKYLINE_BRANDING_PACK_ENTRY));
+
         assert_eq!(
             std::fs::read(title_dir.join("mojangstudios.png")).unwrap(),
             SKYLINE_SPLASH_WIDE_PNG
@@ -214,6 +252,16 @@ mod tests {
             std::fs::read(res.join(".skyline-backup").join("title").join("mojangstudios.png")).unwrap(),
             b"orig-mojang"
         );
+
+        let m1_splash = std::fs::metadata(title_dir.join("mojangstudios.png")).unwrap().modified().unwrap();
+        let m1_opts_hz = std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        apply_skyline_splash_to_instance(&tmp, "26.3", true, Some(&res)).unwrap();
+        assert_eq!(
+            std::fs::metadata(title_dir.join("mojangstudios.png")).unwrap().modified().unwrap(),
+            m1_splash
+        );
+        assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts_hz);
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&res);

@@ -487,19 +487,10 @@ pub async fn download_instance_files(
         .last()
         .ok_or_else(|| "Пустая цепочка версий".to_string())?;
 
-    send_progress(
-        &tx,
-        LaunchProgress::Stage(format!("Скачивание клиента {}...", vanilla_json.id)),
-    );
     let main_jar_path = data_dir
         .join("versions")
         .join(&vanilla_json.id)
         .join(format!("{}.jar", vanilla_json.id));
-    if let Some(dl) = vanilla_json.downloads.as_ref().and_then(|d| d.client.as_ref()) {
-        ensure_file_downloaded(&client, &dl.url, &main_jar_path, dl.sha1.as_deref(), dl.size)
-            .await?;
-    }
-
     let natives_dir = data_dir
         .join("versions")
         .join(&target_version_id)
@@ -509,8 +500,20 @@ pub async fn download_instance_files(
         .map_err(|e| format!("Не удалось создать папку natives: {e}"))?;
 
     let has_custom_res = instance.window_width.is_some() && instance.window_height.is_some();
-    let _ = prepare_libraries(&client, &data_dir, &chain, &natives_dir, has_custom_res, &tx).await?;
-    let _ = prepare_assets(&client, &data_dir, vanilla_json, &inst_dir, &tx).await?;
+    let main_jar_dl = vanilla_json.downloads.as_ref().and_then(|d| d.client.as_ref()).cloned();
+    let main_jar_check = main_jar_path.clone();
+    let client_jar_fut = async {
+        if let Some(dl) = main_jar_dl {
+            if !file_matches_fast(&main_jar_check, dl.size) {
+                ensure_file_downloaded(&client, &dl.url, &main_jar_check, dl.sha1.as_deref(), dl.size)
+                    .await?;
+            }
+        }
+        Ok::<(), String>(())
+    };
+    let libs_fut = prepare_libraries(&client, &data_dir, &chain, &natives_dir, has_custom_res, &tx);
+    let assets_fut = prepare_assets(&client, &data_dir, vanilla_json, &inst_dir, &tx);
+    let (_, _, _) = tokio::try_join!(client_jar_fut, libs_fut, assets_fut)?;
     send_progress(
         &tx,
         LaunchProgress::Log(format!("Файлы версии {} готовы!", instance.mc_version)),
@@ -593,26 +596,47 @@ pub async fn build_java_launch_plan(
         )),
     );
 
-    // 6. Download Client JAR (vanilla or version-specific)
+    // 6–8. Download Client JAR, libraries + natives, and assets concurrently
     send_progress(
         &tx,
-        LaunchProgress::Stage("Проверка основного JAR клиента...".to_string()),
+        LaunchProgress::Stage("Проверка файлов клиента, библиотек и ресурсов...".to_string()),
     );
     let mut main_jar_path = data_dir
         .join("versions")
         .join(&vanilla_json.id)
         .join(format!("{}.jar", vanilla_json.id));
 
-    if let Some(dl) = vanilla_json.downloads.as_ref().and_then(|d| d.client.as_ref()) {
-        ensure_file_downloaded(
-            &client,
-            &dl.url,
-            &main_jar_path,
-            dl.sha1.as_deref(),
-            dl.size,
-        )
-        .await?;
-    }
+    let main_jar_dl = vanilla_json.downloads.as_ref().and_then(|d| d.client.as_ref()).cloned();
+    let main_jar_check = main_jar_path.clone();
+
+    let natives_dir = data_dir
+        .join("versions")
+        .join(&target_version_id)
+        .join("natives");
+    tokio::fs::create_dir_all(&natives_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать папку natives: {e}"))?;
+
+    let has_custom_res = instance.window_width.is_some() && instance.window_height.is_some();
+    let client_jar_fut = async {
+        if let Some(dl) = main_jar_dl {
+            if !file_matches_fast(&main_jar_check, dl.size) {
+                ensure_file_downloaded(
+                    &client,
+                    &dl.url,
+                    &main_jar_check,
+                    dl.sha1.as_deref(),
+                    dl.size,
+                )
+                .await?;
+            }
+        }
+        Ok::<(), String>(())
+    };
+    let libs_fut = prepare_libraries(&client, &data_dir, &chain, &natives_dir, has_custom_res, &tx);
+    let assets_fut = prepare_assets(&client, &data_dir, vanilla_json, &inst_dir, &tx);
+    let (_, classpath_jars, (assets_index_id, assets_dir)) =
+        tokio::try_join!(client_jar_fut, libs_fut, assets_fut)?;
 
     if let Some(custom_jar) = chain.iter().find_map(|v| v.jar.as_ref()) {
         let candidate = data_dir
@@ -631,23 +655,6 @@ pub async fn build_java_launch_plan(
             main_jar_path = top_jar;
         }
     }
-
-    // 7. Resolve & download libraries + extract natives
-    let natives_dir = data_dir
-        .join("versions")
-        .join(&target_version_id)
-        .join("natives");
-    tokio::fs::create_dir_all(&natives_dir)
-        .await
-        .map_err(|e| format!("Не удалось создать папку natives: {e}"))?;
-
-    let has_custom_res = instance.window_width.is_some() && instance.window_height.is_some();
-    let classpath_jars =
-        prepare_libraries(&client, &data_dir, &chain, &natives_dir, has_custom_res, &tx).await?;
-
-    // 8. Download assets
-    let (assets_index_id, assets_dir) =
-        prepare_assets(&client, &data_dir, vanilla_json, &inst_dir, &tx).await?;
 
     // 9. Auth setup (Offline vs Ely.by + authlib-injector)
     let mut jvm_extra_auth: Vec<String> = Vec::new();
@@ -764,8 +771,29 @@ pub async fn build_java_launch_plan(
     let has_custom_xmx = custom_jvm_tokens.iter().any(|a| a.starts_with("-Xmx"));
     if !has_custom_xmx {
         jvm_args.push(format!("-Xmx{}M", instance.memory_mb));
-        let xms = (instance.memory_mb / 4).max(512).min(2048);
-        jvm_args.push(format!("-Xms{}M", xms));
+        if !custom_jvm_tokens.iter().any(|a| a.starts_with("-Xms")) {
+            jvm_args.push("-Xms256M".to_string());
+        }
+    }
+    if required_java >= 17
+        && !custom_jvm_tokens
+            .iter()
+            .any(|a| a.starts_with("-XX:+Use") && a.ends_with("GC"))
+    {
+        for flag in [
+            "-XX:+UseG1GC",
+            "-XX:+ParallelRefProcEnabled",
+            "-XX:MaxGCPauseMillis=50",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+DisableExplicitGC",
+            "-XX:G1NewSizePercent=30",
+            "-XX:G1MaxNewSizePercent=40",
+            "-XX:G1HeapRegionSize=8M",
+            "-XX:G1ReservePercent=20",
+            "-XX:InitiatingHeapOccupancyPercent=15",
+        ] {
+            jvm_args.push(flag.to_string());
+        }
     }
     if !custom_jvm_tokens
         .iter()
@@ -1075,6 +1103,54 @@ async fn ensure_vanilla_json(
     Ok(json_path)
 }
 
+pub fn find_installed_loader_version(
+    data_dir: &Path,
+    loader: ModLoader,
+    mc_version: &str,
+) -> Option<String> {
+    let versions_dir = data_dir.join("versions");
+    let entries = std::fs::read_dir(&versions_dir).ok()?;
+    let mut matches: Vec<String> = Vec::new();
+    let mc_minor = mc_version
+        .strip_prefix("1.")
+        .unwrap_or(mc_version);
+
+    for ent in entries.flatten() {
+        if !ent.path().is_dir() {
+            continue;
+        }
+        let dir_name = ent.file_name().to_string_lossy().to_string();
+        if !ent.path().join(format!("{dir_name}.json")).is_file() {
+            continue;
+        }
+        let ver = match loader {
+            ModLoader::Vanilla => None,
+            ModLoader::Fabric => dir_name
+                .strip_prefix("fabric-loader-")
+                .and_then(|r| r.strip_suffix(&format!("-{mc_version}")))
+                .map(str::to_string),
+            ModLoader::Quilt => dir_name
+                .strip_prefix("quilt-loader-")
+                .and_then(|r| r.strip_suffix(&format!("-{mc_version}")))
+                .map(str::to_string),
+            ModLoader::Forge => dir_name
+                .strip_prefix(&format!("{mc_version}-forge-"))
+                .map(str::to_string),
+            ModLoader::NeoForge => dir_name
+                .strip_prefix("neoforge-")
+                .filter(|v| v.starts_with(&format!("{mc_minor}.")) || v == &mc_minor)
+                .map(str::to_string),
+        };
+        if let Some(v) = ver {
+            if !v.is_empty() {
+                matches.push(v);
+            }
+        }
+    }
+    matches.sort();
+    matches.pop()
+}
+
 async fn ensure_mod_loader(
     client: &Client,
     data_dir: &Path,
@@ -1087,23 +1163,29 @@ async fn ensure_mod_loader(
             let loader_ver = match &instance.loader_version {
                 Some(v) if !v.is_empty() => v.clone(),
                 _ => {
-                    send_progress(
-                        tx,
-                        LaunchProgress::Stage(format!(
-                            "Поиск актуальной версии {}...",
-                            instance.loader.short_name()
-                        )),
-                    );
-                    let list =
-                        fetch_loader_versions(client, instance.loader, &instance.mc_version)
-                            .await?;
-                    list.into_iter().next().ok_or_else(|| {
-                        format!(
-                            "{} недоступен для Minecraft {}",
-                            instance.loader.short_name(),
-                            instance.mc_version
-                        )
-                    })?
+                    if let Some(local_ver) =
+                        find_installed_loader_version(data_dir, instance.loader, &instance.mc_version)
+                    {
+                        local_ver
+                    } else {
+                        send_progress(
+                            tx,
+                            LaunchProgress::Stage(format!(
+                                "Поиск актуальной версии {}...",
+                                instance.loader.short_name()
+                            )),
+                        );
+                        let list =
+                            fetch_loader_versions(client, instance.loader, &instance.mc_version)
+                                .await?;
+                        list.into_iter().next().ok_or_else(|| {
+                            format!(
+                                "{} недоступен для Minecraft {}",
+                                instance.loader.short_name(),
+                                instance.mc_version
+                            )
+                        })?
+                    }
                 }
             };
 
@@ -1161,19 +1243,25 @@ async fn ensure_mod_loader(
             let nf_ver = match &instance.loader_version {
                 Some(v) if !v.is_empty() => v.clone(),
                 _ => {
-                    let list =
-                        fetch_loader_versions(client, ModLoader::NeoForge, &instance.mc_version)
-                            .await?;
-                    list.iter()
-                        .find(|v| !v.contains("beta") && !v.contains("alpha"))
-                        .cloned()
-                        .or_else(|| list.into_iter().next())
-                        .ok_or_else(|| {
-                            format!(
-                                "NeoForge недоступен для Minecraft {}",
-                                instance.mc_version
-                            )
-                        })?
+                    if let Some(local_ver) =
+                        find_installed_loader_version(data_dir, ModLoader::NeoForge, &instance.mc_version)
+                    {
+                        local_ver
+                    } else {
+                        let list =
+                            fetch_loader_versions(client, ModLoader::NeoForge, &instance.mc_version)
+                                .await?;
+                        list.iter()
+                            .find(|v| !v.contains("beta") && !v.contains("alpha"))
+                            .cloned()
+                            .or_else(|| list.into_iter().next())
+                            .ok_or_else(|| {
+                                format!(
+                                    "NeoForge недоступен для Minecraft {}",
+                                    instance.mc_version
+                                )
+                            })?
+                    }
                 }
             };
             let version_id = format!("neoforge-{nf_ver}");
@@ -1206,12 +1294,18 @@ async fn ensure_mod_loader(
             let forge_ver = match &instance.loader_version {
                 Some(v) if !v.is_empty() => v.clone(),
                 _ => {
-                    let list =
-                        fetch_loader_versions(client, ModLoader::Forge, &instance.mc_version)
-                            .await?;
-                    list.into_iter().next().ok_or_else(|| {
-                        format!("Forge недоступен для Minecraft {}", instance.mc_version)
-                    })?
+                    if let Some(local_ver) =
+                        find_installed_loader_version(data_dir, ModLoader::Forge, &instance.mc_version)
+                    {
+                        local_ver
+                    } else {
+                        let list =
+                            fetch_loader_versions(client, ModLoader::Forge, &instance.mc_version)
+                                .await?;
+                        list.into_iter().next().ok_or_else(|| {
+                            format!("Forge недоступен для Minecraft {}", instance.mc_version)
+                        })?
+                    }
                 }
             };
             let version_id = format!("{}-forge-{forge_ver}", instance.mc_version);
@@ -1501,22 +1595,27 @@ async fn prepare_libraries(
         }
     }
 
-    // Filter to missing/invalid files, but still extract all native jars
-    let mut native_jars_to_extract: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    let mut download_jobs: Vec<LibraryDownloadJob> = Vec::new();
-    for job in jobs {
-        if let Some(ref excl) = job.extract_excludes {
-            native_jars_to_extract.push((job.dest.clone(), excl.clone()));
+    // Filter to missing/invalid files in a blocking worker using fast metadata checks
+    let (native_jars_to_extract, download_jobs) = tokio::task::spawn_blocking(move || {
+        let mut native_jars_to_extract: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut download_jobs: Vec<LibraryDownloadJob> = Vec::new();
+        for job in jobs {
+            if let Some(ref excl) = job.extract_excludes {
+                native_jars_to_extract.push((job.dest.clone(), excl.clone()));
+            }
+            if !file_matches_fast(&job.dest, job.size) && !job.url.is_empty() {
+                download_jobs.push(job);
+            }
         }
-        if !file_matches(&job.dest, job.sha1.as_deref(), job.size) && !job.url.is_empty() {
-            download_jobs.push(job);
-        }
-    }
+        (native_jars_to_extract, download_jobs)
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки библиотек: {e}"))?;
 
     if !download_jobs.is_empty() {
         let total = download_jobs.len();
         let done = Arc::new(AtomicUsize::new(0));
-        let sem = Arc::new(Semaphore::new(10));
+        let sem = Arc::new(Semaphore::new(24));
         send_progress(
             tx,
             LaunchProgress::Progress {
@@ -1554,11 +1653,64 @@ async fn prepare_libraries(
         }
     }
 
-    for (jar_path, excludes) in native_jars_to_extract {
-        if jar_path.exists() {
-            extract_natives_jar(&jar_path, natives_dir, &excludes)?;
+    let natives_dir_owned = natives_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut sig_parts: Vec<String> = native_jars_to_extract
+            .iter()
+            .map(|(jar_path, _)| {
+                let name = jar_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let (len, mtime) = std::fs::metadata(jar_path)
+                    .ok()
+                    .map(|m| {
+                        let mt = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        (m.len(), mt)
+                    })
+                    .unwrap_or((0, 0));
+                format!("{name}:{len}:{mtime}")
+            })
+            .collect();
+        sig_parts.sort();
+        let stamp_sig = sig_parts.join("|");
+        let stamp_path = natives_dir_owned.join(".natives-stamp");
+        let has_extracted_files = std::fs::read_dir(&natives_dir_owned)
+            .ok()
+            .is_some_and(|mut rd| {
+                rd.any(|e| {
+                    e.ok().is_some_and(|ent| {
+                        ent.file_name().to_str() != Some(".natives-stamp")
+                    })
+                })
+            });
+
+        if !stamp_sig.is_empty()
+            && has_extracted_files
+            && std::fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == stamp_sig)
+        {
+            return Ok(());
         }
-    }
+
+        for (jar_path, excludes) in &native_jars_to_extract {
+            if jar_path.exists() {
+                extract_natives_jar(jar_path, &natives_dir_owned, excludes)?;
+            }
+        }
+        if !stamp_sig.is_empty() {
+            let _ = std::fs::write(&stamp_path, stamp_sig);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка распаковки natives: {e}"))??;
 
     Ok(classpath_jars)
 }
@@ -1589,14 +1741,16 @@ async fn prepare_assets(
     };
 
     let idx_path = indexes_dir.join(format!("{}.json", idx_info.id));
-    ensure_file_downloaded(
-        client,
-        &idx_info.url,
-        &idx_path,
-        idx_info.sha1.as_deref(),
-        None,
-    )
-    .await?;
+    if !file_matches_fast(&idx_path, None) {
+        ensure_file_downloaded(
+            client,
+            &idx_info.url,
+            &idx_path,
+            idx_info.sha1.as_deref(),
+            None,
+        )
+        .await?;
+    }
 
     let idx_text = tokio::fs::read_to_string(&idx_path)
         .await
@@ -1604,19 +1758,53 @@ async fn prepare_assets(
     let idx_parsed: AssetIndexFile = serde_json::from_str(&idx_text)
         .map_err(|e| format!("Ошибка парсинга индекса ассетов: {e}"))?;
 
-    let mut missing: Vec<(String, PathBuf, AssetObject)> = Vec::new();
-    for (name, obj) in &idx_parsed.objects {
-        let prefix = &obj.hash[0..2];
-        let dest = objects_dir.join(prefix).join(&obj.hash);
-        if !file_matches(&dest, Some(&obj.hash), Some(obj.size)) {
-            missing.push((name.clone(), dest, obj.clone()));
+    let verified_stamp = indexes_dir.join(format!("{}.skyline-verified", idx_info.id));
+    let total_objects = idx_parsed.objects.len();
+    let total_bytes: u64 = idx_parsed.objects.values().map(|o| o.size).sum();
+    let expected_stamp = format!("{total_objects}:{total_bytes}");
+
+    let objects_dir_clone = objects_dir.clone();
+    let verified_stamp_clone = verified_stamp.clone();
+    let expected_stamp_clone = expected_stamp.clone();
+    let objects_vec: Vec<(String, AssetObject)> = idx_parsed
+        .objects
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let missing = tokio::task::spawn_blocking(move || {
+        let stamp_ok = std::fs::read_to_string(&verified_stamp_clone)
+            .ok()
+            .is_some_and(|s| s.trim() == expected_stamp_clone);
+        if stamp_ok && !objects_vec.is_empty() {
+            let sample_indices = [0, objects_vec.len() / 2, objects_vec.len() - 1];
+            let spot_ok = sample_indices.into_iter().all(|idx| {
+                let obj = &objects_vec[idx].1;
+                let dest = objects_dir_clone.join(&obj.hash[0..2]).join(&obj.hash);
+                file_matches_fast(&dest, Some(obj.size))
+            });
+            if spot_ok {
+                return Vec::new();
+            }
         }
-    }
+
+        let mut missing: Vec<(String, PathBuf, AssetObject)> = Vec::new();
+        for (name, obj) in objects_vec {
+            let prefix = &obj.hash[0..2];
+            let dest = objects_dir_clone.join(prefix).join(&obj.hash);
+            if !file_matches_fast(&dest, Some(obj.size)) {
+                missing.push((name, dest, obj));
+            }
+        }
+        missing
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки ассетов: {e}"))?;
 
     if !missing.is_empty() {
         let total = missing.len();
         let done = Arc::new(AtomicUsize::new(0));
-        let sem = Arc::new(Semaphore::new(14));
+        let sem = Arc::new(Semaphore::new(32));
         send_progress(
             tx,
             LaunchProgress::Progress {
@@ -1659,6 +1847,8 @@ async fn prepare_assets(
             res?;
         }
     }
+
+    let _ = tokio::fs::write(&verified_stamp, expected_stamp.as_bytes()).await;
 
     // Legacy virtual/resources mapping if requested by older MC versions
     if idx_parsed.is_virtual || idx_parsed.virtual_assets {
@@ -1801,6 +1991,17 @@ fn library_dedup_key(coords: &str) -> String {
         format!("{}:{}", parts[0], parts[1])
     } else {
         coords.to_string()
+    }
+}
+
+pub fn file_matches_fast(path: &Path, expected_size: Option<u64>) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if let Some(sz) = expected_size {
+        meta.len() == sz
+    } else {
+        meta.len() > 0
     }
 }
 
@@ -2167,5 +2368,34 @@ mod tests {
             let _ = child.wait();
             let _ = std::fs::remove_dir_all(&plan.inst_dir);
         }
+    }
+
+    #[test]
+    fn fast_file_check_and_installed_loader_detection_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyline-mc-fast-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("versions").join("fabric-loader-0.16.10-1.21.4")).unwrap();
+        std::fs::write(
+            tmp.join("versions")
+                .join("fabric-loader-0.16.10-1.21.4")
+                .join("fabric-loader-0.16.10-1.21.4.json"),
+            b"{}",
+        )
+        .unwrap();
+        let sample_file = tmp.join("sample.bin");
+        std::fs::write(&sample_file, b"hello").unwrap();
+
+        assert!(file_matches_fast(&sample_file, Some(5)));
+        assert!(!file_matches_fast(&sample_file, Some(6)));
+        assert!(file_matches_fast(&sample_file, None));
+        assert_eq!(
+            find_installed_loader_version(&tmp, ModLoader::Fabric, "1.21.4").as_deref(),
+            Some("0.16.10")
+        );
+        assert!(find_installed_loader_version(&tmp, ModLoader::Forge, "1.21.4").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -5,6 +5,8 @@ use sha2::{Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 pub const MODRINTH_USER_AGENT: &str = "rust-mc-launcher/0.1.0 (local-desktop-app)";
 
@@ -548,6 +550,7 @@ fn record_modrinth_install(dir: &Path, filename: &str, project_id: &str, version
     }
 }
 
+#[derive(Clone)]
 struct ParsedModMeta {
     mod_id: String,
     name: String,
@@ -555,6 +558,30 @@ struct ParsedModMeta {
     description: String,
     loader_hint: String,
     icon_data_url: Option<String>,
+}
+
+type ModArchiveCacheKey = (PathBuf, u64, u128);
+
+fn file_cache_key(path: &Path) -> Option<ModArchiveCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), meta.len(), mtime))
+}
+
+fn mod_jar_meta_cache() -> &'static Mutex<HashMap<ModArchiveCacheKey, Option<ParsedModMeta>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ModArchiveCacheKey, Option<ParsedModMeta>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mod_zip_icon_cache() -> &'static Mutex<HashMap<ModArchiveCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ModArchiveCacheKey, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn detect_image_mime(bytes: &[u8], file_name: &str) -> &'static str {
@@ -646,12 +673,49 @@ fn extract_icon_from_zip(
 }
 
 fn extract_zip_icon_data_url(path: &Path) -> Option<String> {
+    if let Some(key) = file_cache_key(path) {
+        if let Ok(guard) = mod_zip_icon_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let icon = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| zip::ZipArchive::new(file).ok())
+            .and_then(|mut archive| extract_icon_from_zip(&mut archive, &[]));
+        if let Ok(mut guard) = mod_zip_icon_cache().lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(key, icon.clone());
+        }
+        return icon;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
     extract_icon_from_zip(&mut archive, &[])
 }
 
 fn parse_mod_jar_metadata(jar_path: &Path) -> Option<ParsedModMeta> {
+    if let Some(key) = file_cache_key(jar_path) {
+        if let Ok(guard) = mod_jar_meta_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let parsed = parse_mod_jar_metadata_uncached(jar_path);
+        if let Ok(mut guard) = mod_jar_meta_cache().lock() {
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(key, parsed.clone());
+        }
+        return parsed;
+    }
+    parse_mod_jar_metadata_uncached(jar_path)
+}
+
+fn parse_mod_jar_metadata_uncached(jar_path: &Path) -> Option<ParsedModMeta> {
     let file = std::fs::File::open(jar_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
 

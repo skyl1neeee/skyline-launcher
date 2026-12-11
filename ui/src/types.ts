@@ -453,6 +453,7 @@ export interface InitialStateDto {
   java_installations: JavaInstallation[];
   vanilla_mods_dir: string | null;
   is_launching: boolean;
+  active_games?: number;
   initial_tab?: NavTab | null;
   custom_bg_data_url?: string | null;
   horizon_local_available: boolean;
@@ -509,4 +510,5 @@ export type LaunchEventDto =
   | { kind: "stage"; stage: string }
   | { kind: "progress"; label: string; current: number; total: number }
   | { kind: "log"; line: string }
-  | { kind: "finished"; ok: boolean; message: string };
+  | { kind: "finished"; ok: boolean; message: string }
+  | { kind: "gameState"; running: boolean; active_count: number };

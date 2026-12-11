@@ -17,22 +17,8 @@ export const THEME_PRESETS: {
   { id: "soft-rose", name: "Мягкий коралл", accent: "#FB7185", secondary: "#F43F5E" },
 ];
 
-export const DEFAULT_THEME: ThemeSettings = {
-  preset_id: "antigravity",
-  accent_hex: "#7C9CFF",
-  accent_secondary_hex: "#5B7CFA",
-  backdrop_style: "antigravity",
-  custom_bg_path: null,
-  glass_blur: 16,
-  glass_opacity: 82,
-  bg_blur: 4,
-  card_radius: 14,
-  metallic_sheen: false,
-  spotlight_enabled: true,
-  tilt_enabled: false,
-  snow_enabled: true,
-  smoke_enabled: true,
-};
+import { DEFAULT_THEME } from "../themeDefaults";
+export { DEFAULT_THEME };
 
 interface CustomizationPageProps {
   theme: ThemeSettings;
@@ -321,7 +307,7 @@ export function CustomizationPage({
                 onChange={(v) => update({ snow_enabled: v })}
               />
               <MiniToggle
-                label="Волны на фоне"
+                label="Живой дым (WebGL)"
                 checked={theme.smoke_enabled ?? true}
                 onChange={(v) => update({ smoke_enabled: v })}
               />

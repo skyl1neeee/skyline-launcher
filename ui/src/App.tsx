@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { Gamepad2, Play, X } from "lucide-react";
@@ -28,6 +28,7 @@ import type {
   ThemeSettings,
 } from "./types";
 import { BackdropCanvas } from "./components/BackdropCanvas";
+import { FluidBackground } from "./components/FluidBackground";
 import { AtmosphericEffects } from "./components/AtmosphericEffects";
 import { CustomCursor } from "./components/CustomCursor";
 import { LaunchStatusBar } from "./components/LaunchStatusBar";
@@ -40,16 +41,36 @@ import {
   ModVersionsModal,
 } from "./components/ProfileModals";
 import { HomePage } from "./pages/HomePage";
-import { ProfilesPage } from "./pages/ProfilesPage";
-import { ModsPage } from "./pages/ModsPage";
-import { SkinsPage } from "./pages/SkinsPage";
-import { PlayTogetherPage } from "./pages/PlayTogetherPage";
-import { FriendsPage } from "./pages/FriendsPage";
-import { AccountsPage } from "./pages/AccountsPage";
-import { CustomizationPage, DEFAULT_THEME } from "./pages/CustomizationPage";
-import { LogsPage } from "./pages/LogsPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { DEFAULT_THEME } from "./themeDefaults";
 import { useCloudRealtime } from "./hooks/useCloudRealtime";
+
+const ProfilesPage = lazy(() =>
+  import("./pages/ProfilesPage").then((m) => ({ default: m.ProfilesPage }))
+);
+const ModsPage = lazy(() =>
+  import("./pages/ModsPage").then((m) => ({ default: m.ModsPage }))
+);
+const SkinsPage = lazy(() =>
+  import("./pages/SkinsPage").then((m) => ({ default: m.SkinsPage }))
+);
+const PlayTogetherPage = lazy(() =>
+  import("./pages/PlayTogetherPage").then((m) => ({ default: m.PlayTogetherPage }))
+);
+const FriendsPage = lazy(() =>
+  import("./pages/FriendsPage").then((m) => ({ default: m.FriendsPage }))
+);
+const AccountsPage = lazy(() =>
+  import("./pages/AccountsPage").then((m) => ({ default: m.AccountsPage }))
+);
+const CustomizationPage = lazy(() =>
+  import("./pages/CustomizationPage").then((m) => ({ default: m.CustomizationPage }))
+);
+const LogsPage = lazy(() =>
+  import("./pages/LogsPage").then((m) => ({ default: m.LogsPage }))
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
 
 interface ToastMsg {
   id: number;
@@ -266,6 +287,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>(() => getInitialPreviewTab());
   const [cloudAuthChecked, setCloudAuthChecked] = useState(false);
   const [isLaunching, setIsLaunching] = useState(false);
+  const [activeGamesCount, setActiveGamesCount] = useState(0);
   const [launchStage, setLaunchStage] = useState("");
   const [launchStatus, setLaunchStatus] = useState<LaunchUiStatus>("idle");
   const [launchPercent, setLaunchPercent] = useState(0);
@@ -296,6 +318,8 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const inviteTimerRef = useRef<number | null>(null);
   const themeSaveTimerRef = useRef<number | null>(null);
+  const logBufferRef = useRef<string[]>([]);
+  const logFlushTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, isError = false) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -353,6 +377,7 @@ export function App() {
         setJavaInstallations(state.java_installations);
         setVanillaModsDir(state.vanilla_mods_dir);
         setIsLaunching(state.is_launching);
+        setActiveGamesCount(state.active_games ?? 0);
         if (state.coop_state) setCoopState(state.coop_state);
         if (state.server_state) setServerState(state.server_state);
         if (state.avatar_data_urls) setAvatarDataUrls(state.avatar_data_urls);
@@ -371,19 +396,41 @@ export function App() {
       })
       .catch((e) => showToast(`Ошибка инициализации: ${e}`, true));
 
-    api
-      .fetchVersions()
-      .then(setMcVersions)
-      .catch(() => {});
+    const deferTimer = window.setTimeout(() => {
+      api
+        .fetchVersions()
+        .then(setMcVersions)
+        .catch(() => {});
 
-    api
-      .fetchHorizonReleases()
-      .then(setHorizonBuilds)
-      .catch(() => {});
+      api
+        .fetchHorizonReleases()
+        .then(setHorizonBuilds)
+        .catch(() => {});
+    }, 150);
 
     if (!isTauriRuntime()) {
-      return;
+      return () => {
+        window.clearTimeout(deferTimer);
+      };
     }
+
+    const flushLogsNow = () => {
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
+      if (logBufferRef.current.length === 0) return;
+      const chunk = logBufferRef.current;
+      logBufferRef.current = [];
+      setLogs((prev) => [...prev.slice(-(2200 - Math.min(chunk.length, 2200))), ...chunk]);
+    };
+
+    const enqueueLog = (line: string) => {
+      logBufferRef.current.push(line);
+      if (logFlushTimerRef.current === null) {
+        logFlushTimerRef.current = window.setTimeout(flushLogsNow, 120);
+      }
+    };
 
     const unlistenLaunch = listen<LaunchEventDto>("launch-event", (ev) => {
       const payload = ev.payload;
@@ -394,7 +441,7 @@ export function App() {
         setLaunchStatus(
           payload.stage.toLowerCase().includes("запущен") ? "running" : "launching"
         );
-        setLogs((prev) => [...prev.slice(-2200), `[Лаунчер] ${payload.stage}`]);
+        enqueueLog(`[Лаунчер] ${payload.stage}`);
       } else if (payload.kind === "progress") {
         setLaunchStage(payload.label);
         setLaunchStatus("launching");
@@ -407,8 +454,14 @@ export function App() {
           total: payload.total,
         });
       } else if (payload.kind === "log") {
-        setLogs((prev) => [...prev.slice(-2200), payload.line]);
+        enqueueLog(payload.line);
+      } else if (payload.kind === "gameState") {
+        setActiveGamesCount(payload.active_count);
+        if (payload.running) {
+          setLaunchStatus("running");
+        }
       } else if (payload.kind === "finished") {
+        flushLogsNow();
         setIsLaunching(false);
         setLaunchProgress(null);
         setLaunchStatus(payload.ok ? "success" : "error");
@@ -439,6 +492,10 @@ export function App() {
     });
 
     return () => {
+      window.clearTimeout(deferTimer);
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+      }
       unlistenLaunch.then((fn) => fn());
       unlistenAccount.then((fn) => fn());
     };
@@ -866,6 +923,7 @@ export function App() {
   }
 
   const isBrowserShot = isBrowserShotMode();
+  const isGameBusy = isLaunching || activeGamesCount > 0;
 
   return (
     <MotionConfig
@@ -878,11 +936,20 @@ export function App() {
         spotlightRef={spotlightRef}
       />
 
+      <FluidBackground
+        enabled={activeTheme.smoke_enabled ?? true}
+        accentHex={activeTheme.accent_hex || "#7C9CFF"}
+        accentSecondaryHex={activeTheme.accent_secondary_hex || "#5B7CFA"}
+        reducedMotion={config.reduced_motion}
+        suspended={isGameBusy}
+      />
+
       <AtmosphericEffects
         snowEnabled={activeTheme.snow_enabled ?? true}
         smokeEnabled={activeTheme.smoke_enabled ?? true}
         accentHex={activeTheme.accent_hex || "#7C9CFF"}
         reducedMotion={config.reduced_motion}
+        paused={isGameBusy}
       />
 
       <CustomCursor
@@ -955,6 +1022,19 @@ export function App() {
                   tabKey={activeTab}
                   onRecover={() => setActiveTab("home")}
                 >
+                  <Suspense
+                    fallback={
+                      <div
+                        style={{
+                          padding: 28,
+                          color: "var(--text-secondary)",
+                          fontSize: 13,
+                        }}
+                      >
+                        Загрузка раздела...
+                      </div>
+                    }
+                  >
                   {activeTab === "home" && (
                     <HomePage
                       activeInstance={activeInstance}
@@ -1307,6 +1387,7 @@ export function App() {
                       }}
                     />
                   )}
+                  </Suspense>
                 </ScreenErrorBoundary>
               </motion.div>
             </AnimatePresence>

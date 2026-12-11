@@ -84,7 +84,7 @@ use reqwest::Client;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::{Emitter, State};
 
@@ -97,7 +97,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 struct AppState {
     http: Client,
     config: Arc<Mutex<LauncherConfig>>,
+    java_cache: Arc<Mutex<Option<Vec<JavaInstallation>>>>,
     is_launching: Arc<AtomicBool>,
+    active_games: Arc<AtomicUsize>,
     coop: Arc<CoopManager>,
     server: Arc<ServerManager>,
 }
@@ -108,6 +110,7 @@ struct InitialStateDto {
     java_installations: Vec<JavaInstallation>,
     vanilla_mods_dir: Option<String>,
     is_launching: bool,
+    active_games: usize,
     initial_tab: Option<String>,
     custom_bg_data_url: Option<String>,
     horizon_local_available: bool,
@@ -118,14 +121,34 @@ struct InitialStateDto {
     skin_data_urls: HashMap<String, String>,
 }
 
+fn get_or_scan_java_cached(
+    java_cache: &Arc<Mutex<Option<Vec<JavaInstallation>>>>,
+    data_dir: &std::path::Path,
+    force_refresh: bool,
+) -> Vec<JavaInstallation> {
+    if !force_refresh {
+        if let Ok(guard) = java_cache.lock() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
+    }
+    let installs = discover_java_installations(data_dir);
+    if let Ok(mut guard) = java_cache.lock() {
+        *guard = Some(installs.clone());
+    }
+    installs
+}
+
 fn build_initial_state_dto(
     cfg: LauncherConfig,
     state: &AppState,
     initial_tab: Option<String>,
 ) -> InitialStateDto {
-    let java_installations = discover_java_installations(&cfg.data_dir);
+    let java_installations = get_or_scan_java_cached(&state.java_cache, &cfg.data_dir, false);
     let vanilla_mods_dir = default_vanilla_mods_dir().map(|p| p.display().to_string());
     let is_launching = state.is_launching.load(Ordering::Relaxed);
+    let active_games = state.active_games.load(Ordering::Relaxed);
     let custom_bg_data_url = cfg
         .theme
         .custom_bg_path
@@ -150,6 +173,7 @@ fn build_initial_state_dto(
         java_installations,
         vanilla_mods_dir,
         is_launching,
+        active_games,
         initial_tab,
         custom_bg_data_url,
         horizon_local_available,
@@ -233,6 +257,10 @@ enum LaunchEventDto {
         ok: bool,
         message: String,
     },
+    GameState {
+        running: bool,
+        active_count: usize,
+    },
 }
 
 fn find_instance(cfg: &LauncherConfig, instance_id: &str) -> Result<models::Instance, String> {
@@ -244,7 +272,7 @@ fn find_instance(cfg: &LauncherConfig, instance_id: &str) -> Result<models::Inst
 }
 
 #[tauri::command]
-fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto, String> {
+async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto, String> {
     let cfg = state
         .config
         .lock()
@@ -253,7 +281,27 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto, Stri
     let initial_tab = std::env::args()
         .skip_while(|a| a != "--tab")
         .nth(1);
-    Ok(build_initial_state_dto(cfg, &state, initial_tab))
+    let http = state.http.clone();
+    let config_arc = state.config.clone();
+    let java_cache = state.java_cache.clone();
+    let is_launching = state.is_launching.clone();
+    let active_games = state.active_games.clone();
+    let coop = state.coop.clone();
+    let server = state.server.clone();
+    tokio::task::spawn_blocking(move || {
+        let tmp_state = AppState {
+            http,
+            config: config_arc,
+            java_cache,
+            is_launching,
+            active_games,
+            coop,
+            server,
+        };
+        build_initial_state_dto(cfg, &tmp_state, initial_tab)
+    })
+    .await
+    .map_err(|e| format!("Ошибка инициализации: {e}"))
 }
 
 #[tauri::command]
@@ -342,15 +390,40 @@ async fn pick_data_dir(state: State<'_, AppState>) -> Result<Option<InitialState
     let Some(dir) = picked else {
         return Ok(None);
     };
-    let mut cfg = state
-        .config
-        .lock()
-        .map_err(|_| "Ошибка блокировки".to_string())?;
-    cfg.data_dir = dir;
-    save_config(&cfg)?;
-    let cfg_clone = cfg.clone();
-    drop(cfg);
-    Ok(Some(build_initial_state_dto(cfg_clone, &state, None)))
+    let cfg_clone = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        cfg.data_dir = dir;
+        save_config(&cfg)?;
+        cfg.clone()
+    };
+    let http = state.http.clone();
+    let config_arc = state.config.clone();
+    let java_cache = state.java_cache.clone();
+    let is_launching = state.is_launching.clone();
+    let active_games = state.active_games.clone();
+    let coop = state.coop.clone();
+    let server = state.server.clone();
+    let dto = tokio::task::spawn_blocking(move || {
+        if let Ok(mut g) = java_cache.lock() {
+            *g = None;
+        }
+        let tmp_state = AppState {
+            http,
+            config: config_arc,
+            java_cache,
+            is_launching,
+            active_games,
+            coop,
+            server,
+        };
+        build_initial_state_dto(cfg_clone, &tmp_state, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Some(dto))
 }
 
 #[tauri::command]
@@ -1235,14 +1308,17 @@ fn delete_instance(
 }
 
 #[tauri::command]
-fn rescan_java(state: State<'_, AppState>) -> Result<Vec<JavaInstallation>, String> {
+async fn rescan_java(state: State<'_, AppState>) -> Result<Vec<JavaInstallation>, String> {
     let data_dir = state
         .config
         .lock()
         .map_err(|_| "Ошибка блокировки".to_string())?
         .data_dir
         .clone();
-    Ok(discover_java_installations(&data_dir))
+    let java_cache = state.java_cache.clone();
+    tokio::task::spawn_blocking(move || get_or_scan_java_cached(&java_cache, &data_dir, true))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1257,7 +1333,10 @@ async fn install_adoptium_java(
         .data_dir
         .clone();
     download_adoptium_jre(&state.http, &data_dir, major_version).await?;
-    Ok(discover_java_installations(&data_dir))
+    let java_cache = state.java_cache.clone();
+    tokio::task::spawn_blocking(move || get_or_scan_java_cached(&java_cache, &data_dir, true))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1344,7 +1423,7 @@ async fn install_mod(
 }
 
 #[tauri::command]
-fn list_installed_mods(
+async fn list_installed_mods(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<Vec<InstalledMod>, String> {
@@ -1356,14 +1435,20 @@ fn list_installed_mods(
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
     let inst_dir = instance_dir(&data_dir, &inst);
-    if inst.engine == GameEngine::RustHorizon {
-        return Ok(scan_horizon_as_installed_mods(&inst_dir));
-    }
-    Ok(scan_all_instance_addons(&inst_dir))
+    let is_horizon = inst.engine == GameEngine::RustHorizon;
+    tokio::task::spawn_blocking(move || {
+        if is_horizon {
+            scan_horizon_as_installed_mods(&inst_dir)
+        } else {
+            scan_all_instance_addons(&inst_dir)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn toggle_mod(
+async fn toggle_mod(
     state: State<'_, AppState>,
     instance_id: String,
     file_name: String,
@@ -1376,17 +1461,21 @@ fn toggle_mod(
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
     let inst_dir = instance_dir(&data_dir, &inst);
-    let list = scan_all_instance_addons(&inst_dir);
-    let entry = list
-        .iter()
-        .find(|m| m.file_name == file_name)
-        .ok_or_else(|| "Файл мода не найден.".to_string())?;
-    toggle_mod_enabled(entry)?;
-    Ok(scan_all_instance_addons(&inst_dir))
+    tokio::task::spawn_blocking(move || {
+        let list = scan_all_instance_addons(&inst_dir);
+        let entry = list
+            .iter()
+            .find(|m| m.file_name == file_name)
+            .ok_or_else(|| "Файл мода не найден.".to_string())?;
+        toggle_mod_enabled(entry)?;
+        Ok(scan_all_instance_addons(&inst_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn remove_mod(
+async fn remove_mod(
     state: State<'_, AppState>,
     instance_id: String,
     file_name: String,
@@ -1399,13 +1488,17 @@ fn remove_mod(
         (cfg.data_dir.clone(), find_instance(&cfg, &instance_id)?)
     };
     let inst_dir = instance_dir(&data_dir, &inst);
-    let list = scan_all_instance_addons(&inst_dir);
-    let entry = list
-        .iter()
-        .find(|m| m.file_name == file_name)
-        .ok_or_else(|| "Файл мода не найден.".to_string())?;
-    delete_mod(entry)?;
-    Ok(scan_all_instance_addons(&inst_dir))
+    tokio::task::spawn_blocking(move || {
+        let list = scan_all_instance_addons(&inst_dir);
+        let entry = list
+            .iter()
+            .find(|m| m.file_name == file_name)
+            .ok_or_else(|| "Файл мода не найден.".to_string())?;
+        delete_mod(entry)?;
+        Ok(scan_all_instance_addons(&inst_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1584,6 +1677,7 @@ async fn launch_instance(
 
     let client = state.http.clone();
     let launching_flag = state.is_launching.clone();
+    let active_games_arc = state.active_games.clone();
     let config_arc = state.config.clone();
 
     tauri::async_runtime::spawn(async move {
@@ -1640,18 +1734,23 @@ async fn launch_instance(
                 }
             }
         } else if account.kind == AccountKind::SkylineCloud {
-            if let Ok(updated) = supa_refresh(&client, &data_dir, &account).await {
-                if let Ok(mut cfg) = config_arc.lock() {
-                    if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
-                        *slot = updated.clone();
-                        let _ = save_config(&cfg);
+            let client_bg = client.clone();
+            let data_dir_bg = data_dir.clone();
+            let account_bg = account.clone();
+            let config_bg = config_arc.clone();
+            let app_bg = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(updated) = supa_refresh(&client_bg, &data_dir_bg, &account_bg).await {
+                    if let Ok(mut cfg) = config_bg.lock() {
+                        if let Some(slot) = cfg.accounts.iter_mut().find(|a| a.id == updated.id) {
+                            *slot = updated.clone();
+                            let _ = save_config(&cfg);
+                        }
                     }
+                    let _ = app_bg.emit("account-updated", &updated);
                 }
-                let _ = app.emit("account-updated", &updated);
-                updated
-            } else {
-                account
-            }
+            });
+            account
         } else {
             account
         };
@@ -1659,6 +1758,7 @@ async fn launch_instance(
         let (ltx, lrx) = mpsc::channel::<LaunchProgress>();
         let app_fwd = app.clone();
         let flag_fwd = launching_flag.clone();
+        let active_games_fwd = active_games_arc.clone();
         let started_announced = Arc::new(AtomicBool::new(false));
         let started_fwd = started_announced.clone();
         std::thread::spawn(move || {
@@ -1685,15 +1785,24 @@ async fn launch_instance(
                         let _ = app_fwd.emit("launch-event", LaunchEventDto::Log { line });
                     }
                     LaunchProgress::Started => {
-                        started_fwd.store(true, Ordering::SeqCst);
-                        flag_fwd.store(false, Ordering::SeqCst);
-                        let _ = app_fwd.emit(
-                            "launch-event",
-                            LaunchEventDto::Finished {
-                                ok: true,
-                                message: "Игра запущена! При необходимости можно запустить ещё окно.".to_string(),
-                            },
-                        );
+                        if !started_fwd.swap(true, Ordering::SeqCst) {
+                            flag_fwd.store(false, Ordering::SeqCst);
+                            let count = active_games_fwd.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = app_fwd.emit(
+                                "launch-event",
+                                LaunchEventDto::GameState {
+                                    running: true,
+                                    active_count: count,
+                                },
+                            );
+                            let _ = app_fwd.emit(
+                                "launch-event",
+                                LaunchEventDto::Finished {
+                                    ok: true,
+                                    message: "Игра запущена! При необходимости можно запустить ещё окно.".to_string(),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1708,6 +1817,16 @@ async fn launch_instance(
             }
         };
         let was_started = started_announced.load(Ordering::SeqCst);
+        if was_started {
+            let prev = active_games_arc
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)))
+                .unwrap_or(0);
+            let remaining = prev.saturating_sub(1);
+            emit_ev(LaunchEventDto::GameState {
+                running: remaining > 0,
+                active_count: remaining,
+            });
+        }
         match res {
             Ok(()) => {
                 if was_started {
@@ -2979,14 +3098,16 @@ fn coop_stop_join(state: State<'_, AppState>) -> CoopStateDto {
 }
 
 #[tauri::command]
-fn scan_pc_minecraft_cmd(state: State<'_, AppState>) -> Result<DiscoveredMinecraftDto, String> {
+async fn scan_pc_minecraft_cmd(state: State<'_, AppState>) -> Result<DiscoveredMinecraftDto, String> {
     let data_dir = state
         .config
         .lock()
         .map_err(|_| "Ошибка блокировки".to_string())?
         .data_dir
         .clone();
-    Ok(scan_pc_minecraft(&data_dir))
+    tokio::task::spawn_blocking(move || scan_pc_minecraft(&data_dir))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3046,6 +3167,9 @@ fn import_discovered_build(
 fn main() {
     let http = Client::builder()
         .user_agent("skyline-launcher/0.5.2")
+        .pool_max_idle_per_host(16)
+        .tcp_nodelay(true)
+        .connect_timeout(std::time::Duration::from_secs(8))
         .build()
         .unwrap_or_else(|_| Client::new());
     let config = load_config();
@@ -3059,7 +3183,9 @@ fn main() {
         .manage(AppState {
             http,
             config: Arc::new(Mutex::new(config)),
+            java_cache: Arc::new(Mutex::new(None)),
             is_launching: Arc::new(AtomicBool::new(false)),
+            active_games: Arc::new(AtomicUsize::new(0)),
             coop: coop_mgr,
             server: server_mgr,
         })
