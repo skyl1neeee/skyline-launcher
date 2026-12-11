@@ -4,7 +4,9 @@ use igd_next::{PortMappingProtocol, SearchOptions};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const SKYLINE_COOP_ALPN: &[u8] = b"skyline/mc-coop/1";
+const SKYLINE_SYNC_ALPN: &[u8] = b"skyline/mc-sync/1";
+const MAX_SYNC_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoopTicket {
@@ -31,6 +35,45 @@ pub struct CoopTicket {
     /// Direct reachable TCP endpoints (`upnp_ip:port`, `lan_ip:port`) tried before QUIC P2P.
     #[serde(default)]
     pub direct_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mods_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_sync_ready: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopSyncFileEntry {
+    pub rel_path: String,
+    pub kind: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopSyncManifest {
+    pub instance_name: String,
+    pub engine: String,
+    pub mc_version: String,
+    pub loader: String,
+    #[serde(default)]
+    pub loader_version: Option<String>,
+    #[serde(default)]
+    pub horizon_channel: Option<String>,
+    #[serde(default)]
+    pub files: Vec<CoopSyncFileEntry>,
+    #[serde(default)]
+    pub enabled_resourcepacks: Vec<String>,
+    #[serde(default)]
+    pub horizon_mods_txt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -49,6 +92,16 @@ pub struct CoopHostStatus {
     pub engine: Option<String>,
     #[serde(default)]
     pub loader: Option<String>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub loader_version: Option<String>,
+    #[serde(default)]
+    pub horizon_channel: Option<String>,
+    #[serde(default)]
+    pub mods_count: Option<usize>,
+    #[serde(default)]
+    pub packs_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -65,6 +118,16 @@ pub struct CoopJoinStatus {
     pub engine: Option<String>,
     #[serde(default)]
     pub loader: Option<String>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub loader_version: Option<String>,
+    #[serde(default)]
+    pub horizon_channel: Option<String>,
+    #[serde(default)]
+    pub mods_count: Option<usize>,
+    #[serde(default)]
+    pub packs_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,10 +221,21 @@ impl CoopManager {
         host_nick: String,
         try_upnp: bool,
     ) -> Result<CoopHostStatus, String> {
-        self.start_host_with_meta(local_port, room_name, host_nick, try_upnp, None, None, None, false)
-            .await
+        self.start_host_with_sync(
+            local_port,
+            room_name,
+            host_nick,
+            try_upnp,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub async fn start_host_with_meta(
         &self,
@@ -173,6 +247,33 @@ impl CoopManager {
         engine: Option<String>,
         loader: Option<String>,
         require_listening: bool,
+    ) -> Result<CoopHostStatus, String> {
+        self.start_host_with_sync(
+            local_port,
+            room_name,
+            host_nick,
+            try_upnp,
+            mc_version,
+            engine,
+            loader,
+            require_listening,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_host_with_sync(
+        &self,
+        local_port: u16,
+        room_name: String,
+        host_nick: String,
+        try_upnp: bool,
+        mc_version: Option<String>,
+        engine: Option<String>,
+        loader: Option<String>,
+        require_listening: bool,
+        sync_source: Option<(CoopSyncManifest, PathBuf)>,
     ) -> Result<CoopHostStatus, String> {
         if require_listening && !probe_tcp_port_open(local_port).await {
             let detected = probe_local_minecraft_ports().await;
@@ -205,7 +306,7 @@ impl CoopManager {
         let secret_key = SecretKey::generate();
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
-            .alpns(vec![SKYLINE_COOP_ALPN.to_vec()])
+            .alpns(vec![SKYLINE_COOP_ALPN.to_vec(), SKYLINE_SYNC_ALPN.to_vec()])
             .relay_mode(RelayMode::Default)
             .transport_config(transport_cfg)
             .bind()
@@ -244,6 +345,33 @@ impl CoopManager {
             }
         }
 
+        let (
+            sync_instance_name,
+            sync_loader_version,
+            sync_horizon_channel,
+            sync_mods_count,
+            sync_packs_count,
+            sync_ready,
+            sync_state,
+        ) = if let Some((manifest, inst_dir)) = sync_source {
+            let mods_cnt = manifest.files.iter().filter(|f| f.kind == "mod").count();
+            let packs_cnt = manifest.files.iter().filter(|f| f.kind != "mod").count();
+            let iname = Some(manifest.instance_name.clone());
+            let lver = manifest.loader_version.clone();
+            let hch = manifest.horizon_channel.clone();
+            (
+                iname,
+                lver,
+                hch,
+                Some(mods_cnt),
+                Some(packs_cnt),
+                Some(true),
+                Some((Arc::new(manifest), Arc::new(inst_dir))),
+            )
+        } else {
+            (None, None, None, None, None, None, None)
+        };
+
         let ticket = CoopTicket {
             v: 1,
             host_nick: host_nick.clone(),
@@ -260,6 +388,12 @@ impl CoopManager {
             engine: engine.clone(),
             loader: loader.clone(),
             direct_addrs,
+            instance_name: sync_instance_name.clone(),
+            loader_version: sync_loader_version.clone(),
+            horizon_channel: sync_horizon_channel.clone(),
+            mods_count: sync_mods_count,
+            packs_count: sync_packs_count,
+            pack_sync_ready: sync_ready,
         };
         let encoded_ticket = encode_coop_ticket(&ticket)?;
 
@@ -275,6 +409,11 @@ impl CoopManager {
             mc_version,
             engine,
             loader,
+            instance_name: sync_instance_name,
+            loader_version: sync_loader_version,
+            horizon_channel: sync_horizon_channel,
+            mods_count: sync_mods_count,
+            packs_count: sync_packs_count,
         };
 
         if let Ok(mut st) = self.host_status.lock() {
@@ -306,8 +445,15 @@ impl CoopManager {
                         let st_arc = host_status_arc.clone();
                         let peers_cnt = active_peers.clone();
                         let tot_cnt = total_conns.clone();
+                        let sync_ref = sync_state.clone();
                         tokio::spawn(async move {
                             let Ok(conn) = accepting.await else { return; };
+                            if conn.alpn() == SKYLINE_SYNC_ALPN {
+                                if let Some((manifest_arc, inst_dir_arc)) = sync_ref {
+                                    serve_sync_connection(conn, manifest_arc, inst_dir_arc).await;
+                                }
+                                return;
+                            }
                             let cur = peers_cnt.fetch_add(1, Ordering::SeqCst) + 1;
                             if let Ok(mut g) = st_arc.lock() {
                                 g.active_peers = cur;
@@ -389,6 +535,11 @@ impl CoopManager {
                 mc_version: ticket.mc_version.clone(),
                 engine: ticket.engine.clone(),
                 loader: ticket.loader.clone(),
+                instance_name: ticket.instance_name.clone(),
+                loader_version: ticket.loader_version.clone(),
+                horizon_channel: ticket.horizon_channel.clone(),
+                mods_count: ticket.mods_count,
+                packs_count: ticket.packs_count,
             };
             if let Ok(mut st) = self.join_status.lock() {
                 *st = status.clone();
@@ -469,6 +620,11 @@ impl CoopManager {
             mc_version: ticket.mc_version.clone(),
             engine: ticket.engine.clone(),
             loader: ticket.loader.clone(),
+            instance_name: ticket.instance_name.clone(),
+            loader_version: ticket.loader_version.clone(),
+            horizon_channel: ticket.horizon_channel.clone(),
+            mods_count: ticket.mods_count,
+            packs_count: ticket.packs_count,
         };
         if let Ok(mut st) = self.join_status.lock() {
             *st = status.clone();
@@ -674,15 +830,482 @@ pub fn encode_coop_ticket(ticket: &CoopTicket) -> Result<String, String> {
     ))
 }
 
+#[allow(dead_code)]
+pub fn format_skyline_join_link(room_code: &str) -> String {
+    format!("skyline://join/{}", room_code.trim())
+}
+
+/// Extracts a `SKY1-...` or legacy `SKY-...` invite code from any pasted text,
+/// `skyline://join/...` deep link, `https://...?code=...` URL, or multiline message.
+pub fn extract_coop_ticket_code(raw: &str) -> Option<String> {
+    let decoded = urlencoding::decode(raw)
+        .map(|cow| cow.into_owned())
+        .unwrap_or_else(|_| raw.to_string());
+
+    // Collapse whitespace/newlines inside the pasted string so Telegram/Discord line wraps
+    // inside a long base64url ticket do not truncate the code.
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect();
+
+    let upper = compact.to_ascii_uppercase();
+    let start = upper.find("SKY1-").or_else(|| upper.find("SKY-"))?;
+    let tail = &compact[start..];
+    let prefix_len = if upper[start..].starts_with("SKY1-") { 5 } else { 4 };
+    let payload: String = tail[prefix_len..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '+' | '/'))
+        .collect();
+    if payload.is_empty() {
+        return None;
+    }
+    let norm_prefix = if prefix_len == 5 { "SKY1-" } else { "SKY-" };
+    Some(format!("{norm_prefix}{payload}"))
+}
+
 pub fn decode_coop_ticket(raw: &str) -> Result<CoopTicket, String> {
-    let trimmed = raw.trim();
-    let payload = trimmed.strip_prefix("SKY1-").unwrap_or(trimmed);
+    let extracted = extract_coop_ticket_code(raw)
+        .ok_or_else(|| "Неверный формат кода комнаты SKY1-...".to_string())?;
+    let payload = extracted
+        .strip_prefix("SKY1-")
+        .or_else(|| extracted.strip_prefix("SKY-"))
+        .unwrap_or(&extracted);
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload))
         .map_err(|_| "Неверный формат кода комнаты SKY1-...".to_string())?;
     serde_json::from_slice::<CoopTicket>(&bytes)
         .map_err(|_| "Не удалось прочитать данные комнаты друга.".to_string())
+}
+
+fn sha256_hex_file(path: &Path) -> Option<(u64, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SYNC_FILE_BYTES {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some((meta.len(), hex::encode(hasher.finalize())))
+}
+
+fn parse_enabled_resourcepacks_from_options(inst_dir: &Path) -> Vec<String> {
+    let Ok(txt) = std::fs::read_to_string(inst_dir.join("options.txt")) else {
+        return Vec::new();
+    };
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("resourcePacks:") {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(rest.trim()) {
+                return arr
+                    .into_iter()
+                    .filter(|s| {
+                        s != "vanilla"
+                            && s != "file/skyline-branding.zip"
+                            && s != "file/skyline-skin.zip"
+                    })
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn merge_enabled_resourcepacks_into_options(inst_dir: &Path, packs: &[String]) {
+    if packs.is_empty() {
+        return;
+    }
+    let path = inst_dir.join("options.txt");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut merged: Vec<String> = vec!["vanilla".to_string()];
+    let mut found_line = false;
+    let mut lines: Vec<String> = Vec::new();
+
+    for line in existing.lines() {
+        if line.trim_start().starts_with("resourcePacks:") {
+            found_line = true;
+            if let Some(rest) = line.trim().strip_prefix("resourcePacks:") {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(rest.trim()) {
+                    for item in arr {
+                        if !merged.contains(&item) {
+                            merged.push(item);
+                        }
+                    }
+                }
+            }
+            for p in packs {
+                if !merged.contains(p) {
+                    merged.push(p.clone());
+                }
+            }
+            let json_arr = serde_json::to_string(&merged).unwrap_or_else(|_| "[\"vanilla\"]".to_string());
+            lines.push(format!("resourcePacks:{json_arr}"));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found_line {
+        for p in packs {
+            if !merged.contains(p) {
+                merged.push(p.clone());
+            }
+        }
+        let json_arr = serde_json::to_string(&merged).unwrap_or_else(|_| "[\"vanilla\"]".to_string());
+        lines.push(format!("resourcePacks:{json_arr}"));
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = std::fs::write(path, out);
+}
+
+pub fn build_coop_sync_manifest(
+    inst: &crate::models::Instance,
+    inst_dir: &Path,
+) -> CoopSyncManifest {
+    let mut files = Vec::new();
+    let is_horizon = inst.engine == crate::models::GameEngine::RustHorizon;
+    let mods_folder = if is_horizon { "horizon-mods" } else { "mods" };
+
+    if let Ok(rd) = std::fs::read_dir(inst_dir.join(mods_folder)) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            let lower = fname.to_lowercase();
+            let valid_ext = if is_horizon {
+                lower.ends_with(".hmod") || lower.ends_with(".zip")
+            } else {
+                lower.ends_with(".jar") || lower.ends_with(".zip")
+            };
+            if valid_ext && !lower.ends_with(".disabled") {
+                if let Some((size, sha256)) = sha256_hex_file(&p) {
+                    files.push(CoopSyncFileEntry {
+                        rel_path: format!("{mods_folder}/{fname}"),
+                        kind: "mod".to_string(),
+                        file_name: fname,
+                        size,
+                        sha256,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Ok(rd) = std::fs::read_dir(inst_dir.join("resourcepacks")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            let lower = fname.to_lowercase();
+            if lower.ends_with(".zip")
+                && lower != "skyline-branding.zip"
+                && lower != "skyline-skin.zip"
+            {
+                if let Some((size, sha256)) = sha256_hex_file(&p) {
+                    files.push(CoopSyncFileEntry {
+                        rel_path: format!("resourcepacks/{fname}"),
+                        kind: "resourcepack".to_string(),
+                        file_name: fname,
+                        size,
+                        sha256,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Ok(rd) = std::fs::read_dir(inst_dir.join("shaderpacks")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            let lower = fname.to_lowercase();
+            if (lower.ends_with(".zip") || lower.ends_with(".hshader"))
+                && !lower.ends_with(".disabled")
+            {
+                if let Some((size, sha256)) = sha256_hex_file(&p) {
+                    files.push(CoopSyncFileEntry {
+                        rel_path: format!("shaderpacks/{fname}"),
+                        kind: "shaderpack".to_string(),
+                        file_name: fname,
+                        size,
+                        sha256,
+                    });
+                }
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let horizon_mods_txt = if is_horizon {
+        std::fs::read_to_string(inst_dir.join("horizon-mods.txt")).ok()
+    } else {
+        None
+    };
+
+    CoopSyncManifest {
+        instance_name: inst.name.clone(),
+        engine: match inst.engine {
+            crate::models::GameEngine::Java => "Java".to_string(),
+            crate::models::GameEngine::RustHorizon => "RustHorizon".to_string(),
+        },
+        mc_version: inst.mc_version.clone(),
+        loader: inst.loader.short_name().to_string(),
+        loader_version: inst.loader_version.clone(),
+        horizon_channel: inst.horizon_channel.clone(),
+        files,
+        enabled_resourcepacks: parse_enabled_resourcepacks_from_options(inst_dir),
+        horizon_mods_txt,
+    }
+}
+
+async fn serve_sync_connection(
+    conn: iroh::endpoint::Connection,
+    manifest: Arc<CoopSyncManifest>,
+    inst_dir: Arc<PathBuf>,
+) {
+    loop {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            break;
+        };
+        let man = manifest.clone();
+        let dir = inst_dir.clone();
+        tokio::spawn(async move {
+            let mut req_buf = Vec::with_capacity(256);
+            let mut byte = [0u8; 1];
+            while req_buf.len() < 1024 {
+                match recv.read(&mut byte).await {
+                    Ok(Some(0)) | Ok(None) | Err(_) => break,
+                    Ok(Some(_)) => {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        req_buf.push(byte[0]);
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&req_buf).trim().to_string();
+            if req == "MANIFEST" {
+                if let Ok(json) = serde_json::to_vec(&*man) {
+                    let len = (json.len() as u32).to_be_bytes();
+                    let _ = send.write_all(&len).await;
+                    let _ = send.write_all(&json).await;
+                    let _ = send.flush().await;
+                    let _ = send.finish();
+                }
+            } else if let Some(rel) = req.strip_prefix("FILE ") {
+                if let Some(entry) = man.files.iter().find(|f| f.rel_path == rel) {
+                    let file_path = dir.join(&entry.rel_path);
+                    if let Ok(mut f) = tokio::fs::File::open(&file_path).await {
+                        let size = f.metadata().await.map(|m| m.len()).unwrap_or(entry.size);
+                        let _ = send.write_all(&[1u8]).await;
+                        let _ = send.write_all(&size.to_be_bytes()).await;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            match f.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if send.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = send.flush().await;
+                        let _ = send.finish();
+                        return;
+                    }
+                }
+                let _ = send.write_all(&[0u8]).await;
+                let _ = send.flush().await;
+                let _ = send.finish();
+            }
+        });
+    }
+}
+
+async fn connect_sync_endpoint(room_code: &str) -> Result<(Endpoint, iroh::endpoint::Connection), String> {
+    let ticket = decode_coop_ticket(room_code)?;
+    let remote_addr = ticket_to_endpoint_addr(&ticket)?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![SKYLINE_SYNC_ALPN.to_vec()])
+        .relay_mode(RelayMode::Default)
+        .transport_config(build_low_latency_transport_config())
+        .bind()
+        .await
+        .map_err(|e| format!("Не удалось поднять P2P-клиент синхронизации: {e}"))?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.online()).await;
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        endpoint.connect(remote_addr, SKYLINE_SYNC_ALPN),
+    )
+    .await
+    .map_err(|_| "Таймаут подключения к хосту для проверки сборки".to_string())?
+    .map_err(|e| format!("Хост не поддерживает синхронизацию или недоступен: {e}"))?;
+    Ok((endpoint, conn))
+}
+
+pub async fn fetch_host_sync_manifest(room_code: &str) -> Result<CoopSyncManifest, String> {
+    let (endpoint, conn) = connect_sync_endpoint(room_code).await?;
+    let res = async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("Ошибка запроса манифеста: {e}"))?;
+        send.write_all(b"MANIFEST\n")
+            .await
+            .map_err(|e| format!("Ошибка отправки запроса манифеста: {e}"))?;
+        let _ = send.flush().await;
+        let _ = send.finish();
+
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf)
+            .await
+            .map_err(|e| format!("Ошибка чтения размера манифеста: {e}"))?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err("Манифест сборки слишком большой.".to_string());
+        }
+        let mut buf = vec![0u8; len];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| format!("Ошибка чтения манифеста: {e}"))?;
+        serde_json::from_slice::<CoopSyncManifest>(&buf)
+            .map_err(|e| format!("Ошибка разбора манифеста сборки: {e}"))
+    }
+    .await;
+    let _ = endpoint.close().await;
+    res
+}
+
+pub async fn sync_host_files_to_instance<F>(
+    room_code: &str,
+    manifest: &CoopSyncManifest,
+    target_inst_dir: &Path,
+    progress_cb: F,
+) -> Result<(usize, usize), String>
+where
+    F: Fn(String, usize, usize),
+{
+    tokio::fs::create_dir_all(target_inst_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut missing: Vec<&CoopSyncFileEntry> = Vec::new();
+    let mut skipped = 0usize;
+    for entry in &manifest.files {
+        let dst = target_inst_dir.join(&entry.rel_path);
+        if let Some((_, existing_hash)) = sha256_hex_file(&dst) {
+            if existing_hash == entry.sha256 {
+                skipped += 1;
+                continue;
+            }
+        }
+        missing.push(entry);
+    }
+
+    let mut downloaded = 0usize;
+    if !missing.is_empty() {
+        let total = missing.len();
+        let (endpoint, conn) = connect_sync_endpoint(room_code).await?;
+        let sync_res: Result<(), String> = async {
+            for (idx, entry) in missing.iter().enumerate() {
+                progress_cb(entry.file_name.clone(), idx + 1, total);
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| format!("Ошибка канала передачи {}: {e}", entry.file_name))?;
+                let req = format!("FILE {}\n", entry.rel_path);
+                send.write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| format!("Ошибка запроса {}: {e}", entry.file_name))?;
+                let _ = send.flush().await;
+                let _ = send.finish();
+
+                let mut status = [0u8; 1];
+                recv.read_exact(&mut status)
+                    .await
+                    .map_err(|e| format!("Ошибка ответа для {}: {e}", entry.file_name))?;
+                if status[0] != 1 {
+                    return Err(format!("Хост не смог отдать файл {}", entry.file_name));
+                }
+                let mut sz_buf = [0u8; 8];
+                recv.read_exact(&mut sz_buf)
+                    .await
+                    .map_err(|e| format!("Ошибка размера {}: {e}", entry.file_name))?;
+                let expected_size = u64::from_be_bytes(sz_buf);
+                if expected_size > MAX_SYNC_FILE_BYTES {
+                    return Err(format!("Файл {} превышает лимит 200 МБ", entry.file_name));
+                }
+
+                let dst = target_inst_dir.join(&entry.rel_path);
+                if let Some(parent) = dst.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let tmp_dst = dst.with_extension("skyline-tmp");
+                let mut out_file = tokio::fs::File::create(&tmp_dst)
+                    .await
+                    .map_err(|e| format!("Ошибка создания {}: {e}", entry.file_name))?;
+                let mut hasher = Sha256::new();
+                let mut remaining = expected_size;
+                let mut buf = vec![0u8; 64 * 1024];
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    let n = recv
+                        .read(&mut buf[..to_read])
+                        .await
+                        .map_err(|e| format!("Ошибка загрузки {}: {e}", entry.file_name))?
+                        .ok_or_else(|| format!("Прервана передача {}", entry.file_name))?;
+                    if n == 0 {
+                        return Err(format!("Прервана передача {}", entry.file_name));
+                    }
+                    out_file
+                        .write_all(&buf[..n])
+                        .await
+                        .map_err(|e| format!("Ошибка записи {}: {e}", entry.file_name))?;
+                    hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+                out_file.flush().await.map_err(|e| e.to_string())?;
+                drop(out_file);
+
+                let actual_hash = hex::encode(hasher.finalize());
+                if actual_hash != entry.sha256 {
+                    let _ = tokio::fs::remove_file(&tmp_dst).await;
+                    return Err(format!("Не совпала контрольная сумма для {}", entry.file_name));
+                }
+                if dst.exists() {
+                    let _ = tokio::fs::remove_file(&dst).await;
+                }
+                tokio::fs::rename(&tmp_dst, &dst)
+                    .await
+                    .map_err(|e| format!("Ошибка сохранения {}: {e}", entry.file_name))?;
+                downloaded += 1;
+            }
+            Ok(())
+        }
+        .await;
+        let _ = endpoint.close().await;
+        sync_res?;
+    }
+
+    if let Some(ref hmods_txt) = manifest.horizon_mods_txt {
+        let _ = tokio::fs::write(target_inst_dir.join("horizon-mods.txt"), hmods_txt).await;
+    }
+    merge_enabled_resourcepacks_into_options(target_inst_dir, &manifest.enabled_resourcepacks);
+
+    Ok((downloaded, skipped))
 }
 
 fn ticket_to_endpoint_addr(ticket: &CoopTicket) -> Result<EndpointAddr, String> {
@@ -800,6 +1423,12 @@ mod tests {
             engine: Some("Java".to_string()),
             loader: Some("Fabric".to_string()),
             direct_addrs: vec!["192.168.1.10:25565".to_string()],
+            instance_name: Some("MyPack".to_string()),
+            loader_version: Some("0.16.0".to_string()),
+            horizon_channel: None,
+            mods_count: Some(2),
+            packs_count: Some(1),
+            pack_sync_ready: Some(true),
         };
         let code = encode_coop_ticket(&t).unwrap();
         assert!(code.starts_with("SKY1-"));
@@ -807,6 +1436,75 @@ mod tests {
         assert_eq!(decoded.host_nick, "Steve");
         assert_eq!(decoded.mc_port, 25565);
         assert_eq!(decoded.direct_addrs, vec!["192.168.1.10:25565".to_string()]);
+        assert_eq!(decoded.instance_name.as_deref(), Some("MyPack"));
+    }
+
+    #[test]
+    fn extracts_and_decodes_universal_invite_links() {
+        let t = CoopTicket {
+            v: 1,
+            host_nick: "Alex".to_string(),
+            room_name: "Coop".to_string(),
+            endpoint_id: SecretKey::generate().public().to_string(),
+            addrs: vec![],
+            relay_url: None,
+            mc_port: 25565,
+            mc_version: Some("1.21.4".to_string()),
+            engine: Some("Java".to_string()),
+            loader: Some("Fabric".to_string()),
+            direct_addrs: vec![],
+            instance_name: None,
+            loader_version: None,
+            horizon_channel: None,
+            mods_count: None,
+            packs_count: None,
+            pack_sync_ready: None,
+        };
+        let code = encode_coop_ticket(&t).unwrap();
+        let mid = code.len() / 2;
+        let wrapped = format!("{}\n  {}", &code[..mid], &code[mid..]);
+        let deep = format!("skyline://join/{code}");
+        let web = format!("https://play.example/join?code={}", urlencoding::encode(&code));
+
+        for input in [code.as_str(), wrapped.as_str(), deep.as_str(), web.as_str()] {
+            let dec = decode_coop_ticket(input).unwrap();
+            assert_eq!(dec.host_nick, "Alex");
+            assert_eq!(dec.room_name, "Coop");
+        }
+    }
+
+    #[test]
+    fn builds_manifest_and_syncs_files_skipping_skyline_packs() {
+        let tmp = std::env::temp_dir().join(format!("skyline-sync-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(tmp.join("mods")).unwrap();
+        std::fs::create_dir_all(tmp.join("resourcepacks")).unwrap();
+        std::fs::write(tmp.join("mods").join("sodium.jar"), b"mod-bytes").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("skyline-branding.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("skyline-skin.zip"), b"skip").unwrap();
+        std::fs::write(tmp.join("resourcepacks").join("faithful.zip"), b"pack-bytes").unwrap();
+        std::fs::write(
+            tmp.join("options.txt"),
+            "resourcePacks:[\"vanilla\",\"file/skyline-branding.zip\",\"file/faithful.zip\"]\n",
+        )
+        .unwrap();
+
+        let inst = crate::config::create_instance_record(
+            "HostPack".to_string(),
+            "1.21.4".to_string(),
+            crate::models::ModLoader::Fabric,
+            Some("0.16.0".to_string()),
+            2048,
+            crate::models::GameEngine::Java,
+            None,
+        );
+        let manifest = build_coop_sync_manifest(&inst, &tmp);
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.files.iter().any(|f| f.rel_path == "mods/sodium.jar"));
+        assert!(manifest.files.iter().any(|f| f.rel_path == "resourcepacks/faithful.zip"));
+        assert!(!manifest.files.iter().any(|f| f.file_name == "skyline-branding.zip"));
+        assert_eq!(manifest.enabled_resourcepacks, vec!["file/faithful.zip".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

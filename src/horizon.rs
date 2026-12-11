@@ -328,6 +328,32 @@ fn find_any_prepared_resources(data_dir: &Path, mc_version: &str) -> Option<Path
     None
 }
 
+pub fn horizon_download_urls(channel: &str, preferred_url: Option<&str>) -> Vec<String> {
+    let ch = if channel == "local" || channel.trim().is_empty() {
+        "nightly"
+    } else {
+        channel.trim()
+    };
+    let github_url = format!(
+        "https://github.com/horizon-rust/horizon/releases/download/{ch}/horizon-windows-x64.zip"
+    );
+    let legacy_url = format!("https://dl.playhorizon.dev/{ch}/horizon-windows-x64.zip");
+
+    let mut urls = Vec::new();
+    if let Some(pref) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !pref.contains("dl.playhorizon.dev") {
+            urls.push(pref.to_string());
+        }
+    }
+    if !urls.contains(&github_url) {
+        urls.push(github_url);
+    }
+    if !urls.contains(&legacy_url) {
+        urls.push(legacy_url);
+    }
+    urls
+}
+
 pub async fn fetch_horizon_releases(
     client: &Client,
     data_dir: &Path,
@@ -352,7 +378,7 @@ pub async fn fetch_horizon_releases(
         });
     }
 
-    // 2. Fetch live Nightly info from dl.playhorizon.dev
+    // 2. Fetch live Nightly info (prefer dl.playhorizon.dev/nightly/sdk.json, fallback to GitHub Releases)
     let nightly_dir = horizon_builds_root(data_dir).join("nightly");
     let nightly_installed = nightly_dir.join("horizon-client.exe").is_file();
     let mut nightly_mc = "26.3".to_string();
@@ -361,6 +387,7 @@ pub async fn fetch_horizon_releases(
 
     if let Ok(resp) = client
         .get("https://dl.playhorizon.dev/nightly/sdk.json")
+        .timeout(Duration::from_secs(6))
         .send()
         .await
     {
@@ -373,8 +400,23 @@ pub async fn fetch_horizon_releases(
             }
         }
     }
+    if nightly_date == "Новейшая сборка" {
+        if let Ok(resp) = client
+            .get("https://api.github.com/repos/horizon-rust/horizon/releases/tags/nightly")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if let Some(pub_at) = v.get("published_at").and_then(|x| x.as_str()) {
+                    nightly_date = pub_at.chars().take(10).collect();
+                }
+            }
+        }
+    }
     if let Ok(sums) = client
         .get("https://dl.playhorizon.dev/nightly/SHA256SUMS")
+        .timeout(Duration::from_secs(6))
         .send()
         .await
     {
@@ -389,7 +431,10 @@ pub async fn fetch_horizon_releases(
         channel: "nightly".to_string(),
         mc_version: nightly_mc.clone(),
         date: nightly_date,
-        download_url: Some("https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip".to_string()),
+        download_url: Some(
+            "https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip"
+                .to_string(),
+        ),
         sha256: nightly_sha,
         installed: nightly_installed,
         prepared: has_prepared_resources(&nightly_dir, &nightly_mc)
@@ -403,7 +448,12 @@ pub async fn fetch_horizon_releases(
 
     // 3. Official tagged releases parsed from playhorizon.dev/releases + fallback v0.2.97
     let mut tags: Vec<String> = vec!["v0.2.97".to_string()];
-    if let Ok(html_resp) = client.get("https://playhorizon.dev/releases").send().await {
+    if let Ok(html_resp) = client
+        .get("https://playhorizon.dev/releases")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
         if let Ok(html) = html_resp.text().await {
             for seg in html.split("https://dl.playhorizon.dev/").skip(1) {
                 if let Some((tag, rest)) = seg.split_once('/') {
@@ -423,6 +473,7 @@ pub async fn fetch_horizon_releases(
         let installed = dir.join("horizon-client.exe").is_file();
         let sha = if let Ok(r) = client
             .get(format!("https://dl.playhorizon.dev/{tag}/SHA256SUMS"))
+            .timeout(Duration::from_secs(5))
             .send()
             .await
         {
@@ -440,7 +491,7 @@ pub async fn fetch_horizon_releases(
             mc_version: "26.3".to_string(),
             date: "Стабильный релиз".to_string(),
             download_url: Some(format!(
-                "https://dl.playhorizon.dev/{tag}/horizon-windows-x64.zip"
+                "https://github.com/horizon-rust/horizon/releases/download/{tag}/horizon-windows-x64.zip"
             )),
             sha256: sha,
             installed,
@@ -488,17 +539,61 @@ pub async fn download_and_prepare_horizon(
         .map_err(|e| format!("Не удалось создать папку Horizon: {e}"))?;
 
     if !dest_root.join("horizon-client.exe").is_file() {
-        emit(format!("Скачивание Horizon ({channel}) с playhorizon.dev..."));
-        let bytes = client
-            .get(download_url)
-            .send()
-            .await
-            .map_err(|e| format!("Ошибка загрузки Horizon: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("Сервер Horizon вернул ошибку: {e}"))?
-            .bytes()
-            .await
-            .map_err(|e| format!("Ошибка чтения архива Horizon: {e}"))?;
+        emit(format!("Скачивание Horizon ({channel})..."));
+        let urls = horizon_download_urls(channel, Some(download_url));
+        let mut downloaded_bytes: Option<Vec<u8>> = None;
+        let mut last_err = String::from("Не удалось скачать архив Horizon.");
+
+        'url_loop: for url in &urls {
+            for use_http1 in [false, true] {
+                let req_client = if use_http1 {
+                    match Client::builder()
+                        .http1_only()
+                        .user_agent("skyline-launcher/0.5.4")
+                        .connect_timeout(Duration::from_secs(12))
+                        .build()
+                    {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    }
+                } else {
+                    client.clone()
+                };
+
+                let resp = match req_client
+                    .get(url)
+                    .timeout(Duration::from_secs(180))
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("Ошибка загрузки Horizon ({url}): {e}");
+                        continue;
+                    }
+                };
+                if !resp.status().is_success() {
+                    last_err = format!("Сервер Horizon вернул HTTP {} ({url})", resp.status());
+                    break;
+                }
+                match resp.bytes().await {
+                    Ok(b) if b.len() >= 4 && &b[..2] == b"PK" => {
+                        downloaded_bytes = Some(b.to_vec());
+                        break 'url_loop;
+                    }
+                    Ok(_) => {
+                        last_err = format!("Получен некорректный ZIP-архив Horizon ({url})");
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("Ошибка чтения архива Horizon ({url}): {e}");
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let bytes = downloaded_bytes.ok_or(last_err)?;
 
         emit(format!("Распаковка Horizon ({channel})..."));
         let root_clone = dest_root.clone();
@@ -2166,11 +2261,14 @@ pub async fn launch_horizon_instance(
         Some(r) => r,
         None => {
             if channel == "nightly" || channel == "v0.2.97" {
-                let url = if channel == "nightly" {
-                    "https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip".to_string()
-                } else {
-                    format!("https://dl.playhorizon.dev/{channel}/horizon-windows-x64.zip")
-                };
+                let url = horizon_download_urls(channel, None)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://github.com/horizon-rust/horizon/releases/download/{channel}/horizon-windows-x64.zip"
+                        )
+                    });
                 download_and_prepare_horizon(client, &data_dir, channel, &url, Some(&tx)).await?
             } else {
                 return Err(
@@ -2556,6 +2654,28 @@ fn _verify_sha1(path: &Path, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizon_download_urls_prefers_github_releases_over_retired_dl_host() {
+        let urls = horizon_download_urls(
+            "nightly",
+            Some("https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip"),
+        );
+        assert_eq!(
+            urls[0],
+            "https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip"
+        );
+        assert_eq!(
+            urls[1],
+            "https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip"
+        );
+
+        let tagged = horizon_download_urls("v0.2.97", None);
+        assert_eq!(
+            tagged[0],
+            "https://github.com/horizon-rust/horizon/releases/download/v0.2.97/horizon-windows-x64.zip"
+        );
+    }
 
     #[test]
     fn detects_wasm_v2_support_via_std_module() {

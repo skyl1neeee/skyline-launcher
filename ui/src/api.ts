@@ -6,7 +6,9 @@ import type {
   CloudLookupProfile,
   CoopHostStatus,
   CoopJoinStatus,
+  CoopPreparedInstanceDto,
   CoopStateDto,
+  CoopSyncManifest,
   CoopTicket,
   CustomServerCommand,
   DiscoveredBuild,
@@ -1448,13 +1450,21 @@ export const api = {
       : Promise.resolve([25565]),
   coopDecodeTicket: (roomCode: string) =>
     invoke<CoopTicket>("coop_decode_ticket", { roomCode }),
+  coopFetchHostManifest: (roomCode: string) =>
+    invoke<CoopSyncManifest>("coop_fetch_host_manifest", { roomCode }),
+  coopPrepareHostInstance: (roomCode: string, manifest?: CoopSyncManifest | null) =>
+    invoke<CoopPreparedInstanceDto>("coop_prepare_host_instance", {
+      roomCode,
+      manifest: manifest ?? null,
+    }),
   coopStartHost: (
     localPort: number,
     roomName: string,
     tryUpnp: boolean,
     mcVersion?: string | null,
     engine?: string | null,
-    loader?: string | null
+    loader?: string | null,
+    instanceId?: string | null
   ) =>
     invoke<CoopHostStatus>("coop_start_host", {
       localPort,
@@ -1463,6 +1473,7 @@ export const api = {
       mcVersion: mcVersion ?? null,
       engine: engine ?? null,
       loader: loader ?? null,
+      instanceId: instanceId ?? null,
     }),
   coopStopHost: () => invoke<CoopStateDto>("coop_stop_host"),
   coopStartJoin: (roomCode: string, localPort?: number | null) =>

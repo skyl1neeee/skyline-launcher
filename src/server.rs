@@ -111,6 +111,7 @@ pub struct StartServerRequest {
     pub view_distance: Option<u32>,
     #[serde(default)]
     pub custom_commands: Option<Vec<CustomServerCommand>>,
+    pub source_instance: Option<(crate::models::Instance, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -320,11 +321,14 @@ impl ServerManager {
                     Some(r) => r,
                     None => {
                         let dl_ch = if channel == "local" { "nightly" } else { channel };
-                        let url = if dl_ch == "nightly" {
-                            "https://dl.playhorizon.dev/nightly/horizon-windows-x64.zip".to_string()
-                        } else {
-                            format!("https://dl.playhorizon.dev/{dl_ch}/horizon-windows-x64.zip")
-                        };
+                        let url = crate::horizon::horizon_download_urls(dl_ch, None)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "https://github.com/horizon-rust/horizon/releases/download/{dl_ch}/horizon-windows-x64.zip"
+                                )
+                            });
                         self.append_log(format!("[Skyline] Скачивание сборки Horizon ({dl_ch})..."));
                         download_and_prepare_horizon(client, data_dir, dl_ch, &url, None).await?
                     }
@@ -659,8 +663,11 @@ impl ServerManager {
             "[Skyline] Сервер готов! Поднятие Iroh P2P-туннеля на 127.0.0.1:{actual_port}..."
         ));
 
+        let sync_source = req.source_instance.as_ref().map(|(inst, dir)| {
+            (crate::coop::build_coop_sync_manifest(inst, dir), dir.clone())
+        });
         let host_status = match coop
-            .start_host_with_meta(
+            .start_host_with_sync(
                 actual_port,
                 room_name.clone(),
                 host_nick,
@@ -669,6 +676,7 @@ impl ServerManager {
                 Some(engine_label.clone()),
                 Some(loader_label.clone()),
                 false,
+                sync_source,
             )
             .await
         {
@@ -1072,6 +1080,7 @@ mod tests {
             max_players: None,
             view_distance: None,
             custom_commands: None,
+            source_instance: None,
         };
         let (srv_st, host_st) = srv_mgr
             .start_and_host(&client, &data_dir, &coop_host, req, "HostJava".to_string())
@@ -1210,6 +1219,7 @@ mod tests {
             max_players: None,
             view_distance: None,
             custom_commands: None,
+            source_instance: None,
         };
         let (h_srv_st, h_host_st) = h_srv_mgr
             .start_and_host(&client, &data_dir, &h_host, h_req, "HostRust".to_string())

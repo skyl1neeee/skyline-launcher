@@ -315,6 +315,7 @@ export function App() {
   const [toast, setToast] = useState<ToastMsg | null>(null);
   const [hostInviteBanner, setHostInviteBanner] = useState<FriendNotificationItem | null>(null);
   const [joiningHostBusy, setJoiningHostBusy] = useState(false);
+  const [pendingDeepLink, setPendingDeepLink] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const inviteTimerRef = useRef<number | null>(null);
   const themeSaveTimerRef = useRef<number | null>(null);
@@ -390,7 +391,10 @@ export function App() {
             .catch(() => {})
             .finally(() => setScanningPc(false));
         }
-        if (state.initial_tab) {
+        if (state.pending_deep_link) {
+          setPendingDeepLink(state.pending_deep_link);
+          setActiveTab("play_together");
+        } else if (state.initial_tab) {
           setActiveTab(state.initial_tab);
         }
       })
@@ -612,19 +616,31 @@ export function App() {
     if (!roomCode) return;
     setJoiningHostBusy(true);
     try {
-      const targetInstance =
-        config?.instances.find(
-          (i) =>
-            (!preferredMcVersion || i.mc_version === preferredMcVersion) &&
-            (!preferredEngine || i.engine === preferredEngine)
-        ) || activeInstance;
+      let targetInstanceId: string | undefined;
+      try {
+        showToast("Синхронизация сборки, модов и ресурс-паков хоста...");
+        const prep = await api.coopPrepareHostInstance(roomCode);
+        setConfig(prep.config);
+        targetInstanceId = prep.instance_id;
+        if (prep.synced_files > 0) {
+          showToast(`Установлено файлов хоста: ${prep.synced_files}`);
+        }
+      } catch {
+        const fallback =
+          config?.instances.find(
+            (i) =>
+              (!preferredMcVersion || i.mc_version === preferredMcVersion) &&
+              (!preferredEngine || i.engine === preferredEngine)
+          ) || activeInstance;
+        targetInstanceId = fallback?.id;
+      }
       const join = await api.coopStartJoin(roomCode, 25566);
       setCoopState((prev) => ({ ...prev, join }));
       showToast(
         `Подключение к ${friendName || join.host_nick} поднято — запускаем игру!`
       );
       await handleLaunch(
-        targetInstance?.id,
+        targetInstanceId,
         join.local_connect_addr || "127.0.0.1:25566"
       );
     } catch (e) {
@@ -1140,8 +1156,14 @@ export function App() {
                       mcVersions={mcVersions}
                       activeInstance={activeInstance}
                       isLaunching={isLaunching}
+                      initialJoinTarget={pendingDeepLink}
                       onCoopChange={setCoopState}
                       onServerChange={setServerState}
+                      onPrepareHostInstance={async (roomCode, manifest) => {
+                        const prep = await api.coopPrepareHostInstance(roomCode, manifest);
+                        setConfig(prep.config);
+                        return prep;
+                      }}
                       onLaunchToServer={async (addr, instanceId) => {
                         await handleLaunch(instanceId, addr);
                       }}

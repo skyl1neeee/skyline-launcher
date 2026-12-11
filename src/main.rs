@@ -50,8 +50,9 @@ use config::{
     save_config,
 };
 use coop::{
-    decode_coop_ticket, probe_local_minecraft_ports, CoopHostStatus, CoopJoinStatus, CoopManager,
-    CoopStateDto, CoopTicket,
+    build_coop_sync_manifest, decode_coop_ticket, fetch_host_sync_manifest,
+    probe_local_minecraft_ports, sync_host_files_to_instance, CoopHostStatus, CoopJoinStatus,
+    CoopManager, CoopStateDto, CoopSyncManifest, CoopTicket,
 };
 use server::{CustomServerCommand, LocalServerStatus, ServerManager, StartServerRequest};
 use discovery::{
@@ -100,6 +101,7 @@ struct AppState {
     java_cache: Arc<Mutex<Option<Vec<JavaInstallation>>>>,
     is_launching: Arc<AtomicBool>,
     active_games: Arc<AtomicUsize>,
+    pending_deep_link: Arc<Mutex<Option<String>>>,
     coop: Arc<CoopManager>,
     server: Arc<ServerManager>,
 }
@@ -112,6 +114,7 @@ struct InitialStateDto {
     is_launching: bool,
     active_games: usize,
     initial_tab: Option<String>,
+    pending_deep_link: Option<String>,
     custom_bg_data_url: Option<String>,
     horizon_local_available: bool,
     horizon_local_mc_version: Option<String>,
@@ -168,6 +171,12 @@ fn build_initial_state_dto(
     let avatar_data_urls = collect_avatar_data_urls(&cfg.accounts);
     let skin_data_urls = collect_skin_data_urls(&cfg.accounts);
 
+    let pending_deep_link = state
+        .pending_deep_link
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+
     InitialStateDto {
         config: cfg,
         java_installations,
@@ -175,6 +184,7 @@ fn build_initial_state_dto(
         is_launching,
         active_games,
         initial_tab,
+        pending_deep_link,
         custom_bg_data_url,
         horizon_local_available,
         horizon_local_mc_version,
@@ -286,6 +296,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
     let java_cache = state.java_cache.clone();
     let is_launching = state.is_launching.clone();
     let active_games = state.active_games.clone();
+    let pending_deep_link = state.pending_deep_link.clone();
     let coop = state.coop.clone();
     let server = state.server.clone();
     tokio::task::spawn_blocking(move || {
@@ -295,6 +306,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
             java_cache,
             is_launching,
             active_games,
+            pending_deep_link,
             coop,
             server,
         };
@@ -346,16 +358,33 @@ fn open_instance_folder(state: State<'_, AppState>, instance_id: String) -> Resu
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    let clean_url = url.trim();
+    if !(clean_url.starts_with("https://")
+        || clean_url.starts_with("http://")
+        || clean_url.starts_with("skyline://")
+        || clean_url.starts_with("mailto:"))
+    {
         return Err("Недопустимый URL.".to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &url]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath $env:SKYLINE_OPEN_URL",
+        ])
+        .env("SKYLINE_OPEN_URL", clean_url)
+        .creation_flags(CREATE_NO_WINDOW);
         cmd.spawn()
-            .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
+            .map_err(|e| format!("Не удалось открыть ссылку: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = clean_url;
     }
     Ok(())
 }
@@ -416,6 +445,7 @@ async fn pick_data_dir(state: State<'_, AppState>) -> Result<Option<InitialState
             java_cache,
             is_launching,
             active_games,
+            pending_deep_link: Arc::new(Mutex::new(None)),
             coop,
             server,
         };
@@ -2850,6 +2880,7 @@ fn coop_decode_ticket(room_code: String) -> Result<CoopTicket, String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn coop_start_host(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2859,21 +2890,36 @@ async fn coop_start_host(
     mc_version: Option<String>,
     engine: Option<String>,
     loader: Option<String>,
+    instance_id: Option<String>,
 ) -> Result<CoopHostStatus, String> {
-    let host_nick = {
+    let (host_nick, sync_source) = {
         let cfg = state
             .config
             .lock()
             .map_err(|_| "Ошибка блокировки".to_string())?;
-        cfg.selected_account_id
+        let nick = cfg
+            .selected_account_id
             .as_ref()
             .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
             .map(|a| account_cloud_tag(a))
-            .unwrap_or_else(|| "SkylinePlayer".to_string())
+            .unwrap_or_else(|| "SkylinePlayer".to_string());
+        let target_inst = instance_id
+            .as_deref()
+            .and_then(|id| cfg.instances.iter().find(|i| i.id == id))
+            .or_else(|| {
+                cfg.selected_instance_id
+                    .as_deref()
+                    .and_then(|id| cfg.instances.iter().find(|i| i.id == id))
+            });
+        let sync = target_inst.map(|inst| {
+            let dir = instance_dir(&cfg.data_dir, inst);
+            (build_coop_sync_manifest(inst, &dir), dir)
+        });
+        (nick, sync)
     };
     let status = state
         .coop
-        .start_host_with_meta(
+        .start_host_with_sync(
             local_port,
             room_name.clone(),
             host_nick,
@@ -2882,6 +2928,7 @@ async fn coop_start_host(
             engine.clone(),
             loader.clone(),
             true,
+            sync_source,
         )
         .await?;
 
@@ -2941,7 +2988,7 @@ async fn server_start_and_host(
     view_distance: Option<u32>,
     custom_commands: Option<Vec<CustomServerCommand>>,
 ) -> Result<ServerAndCoopDto, String> {
-    let (data_dir, host_nick, mods_source_dir) = {
+    let (data_dir, host_nick, mods_source_dir, source_instance) = {
         let cfg = state
             .config
             .lock()
@@ -2952,11 +2999,24 @@ async fn server_start_and_host(
             .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
             .map(|a| account_cloud_tag(a))
             .unwrap_or_else(|| "SkylinePlayer".to_string());
-        let mods_dir = source_instance_id
+        let found_inst = source_instance_id
             .as_deref()
             .and_then(|id| cfg.instances.iter().find(|i| i.id == id))
+            .or_else(|| {
+                cfg.selected_instance_id
+                    .as_deref()
+                    .and_then(|id| cfg.instances.iter().find(|i| i.id == id))
+                    .filter(|i| i.engine == engine && i.mc_version == mc_version)
+            })
+            .cloned();
+        let mods_dir = found_inst
+            .as_ref()
             .map(|inst| instance_mods_dir(&cfg.data_dir, inst));
-        (cfg.data_dir.clone(), nick, mods_dir)
+        let src_pair = found_inst.map(|inst| {
+            let dir = instance_dir(&cfg.data_dir, &inst);
+            (inst, dir)
+        });
+        (cfg.data_dir.clone(), nick, mods_dir, src_pair)
     };
 
     let req = StartServerRequest {
@@ -2979,6 +3039,7 @@ async fn server_start_and_host(
         max_players,
         view_distance,
         custom_commands,
+        source_instance,
     };
 
     let (server, host) = state
@@ -3082,6 +3143,160 @@ async fn coop_stop_host(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
     Ok(state.coop.snapshot())
 }
 
+#[derive(Serialize)]
+struct CoopPreparedInstanceDto {
+    config: LauncherConfig,
+    instance_id: String,
+    synced_files: usize,
+    skipped_files: usize,
+    total_files: usize,
+    manifest: CoopSyncManifest,
+}
+
+#[tauri::command]
+async fn coop_fetch_host_manifest(room_code: String) -> Result<CoopSyncManifest, String> {
+    fetch_host_sync_manifest(&room_code).await
+}
+
+#[tauri::command]
+async fn coop_prepare_host_instance(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    room_code: String,
+    manifest: Option<CoopSyncManifest>,
+) -> Result<CoopPreparedInstanceDto, String> {
+    let ticket = decode_coop_ticket(&room_code)?;
+    let resolved_manifest = match manifest {
+        Some(m) => m,
+        None => match fetch_host_sync_manifest(&room_code).await {
+            Ok(m) => m,
+            Err(_) => CoopSyncManifest {
+                instance_name: ticket
+                    .instance_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Сборка {}", ticket.host_nick)),
+                engine: ticket
+                    .engine
+                    .clone()
+                    .unwrap_or_else(|| "Java".to_string()),
+                mc_version: ticket
+                    .mc_version
+                    .clone()
+                    .unwrap_or_else(|| "1.21.4".to_string()),
+                loader: ticket
+                    .loader
+                    .clone()
+                    .unwrap_or_else(|| "Vanilla".to_string()),
+                loader_version: ticket.loader_version.clone(),
+                horizon_channel: ticket.horizon_channel.clone(),
+                files: Vec::new(),
+                enabled_resourcepacks: Vec::new(),
+                horizon_mods_txt: None,
+            },
+        },
+    };
+
+    let target_engine = if resolved_manifest.engine == "RustHorizon" {
+        GameEngine::RustHorizon
+    } else {
+        GameEngine::Java
+    };
+    let target_loader = match resolved_manifest.loader.to_lowercase().as_str() {
+        "fabric" => ModLoader::Fabric,
+        "forge" => ModLoader::Forge,
+        "neoforge" => ModLoader::NeoForge,
+        _ => ModLoader::Vanilla,
+    };
+
+    let (target_inst_dir, instance_id, next_cfg) = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let existing_idx = cfg.instances.iter().position(|i| {
+            i.engine == target_engine
+                && i.mc_version == resolved_manifest.mc_version
+                && (target_engine == GameEngine::RustHorizon || i.loader == target_loader)
+        });
+        let inst_id = if let Some(idx) = existing_idx {
+            cfg.instances[idx].id.clone()
+        } else {
+            let label = if resolved_manifest.instance_name.trim().is_empty() {
+                format!("Сборка {}", ticket.host_nick)
+            } else {
+                format!("{} ({})", resolved_manifest.instance_name, ticket.host_nick)
+            };
+            let inst = create_instance_record(
+                label,
+                resolved_manifest.mc_version.clone(),
+                if target_engine == GameEngine::RustHorizon {
+                    ModLoader::Vanilla
+                } else {
+                    target_loader
+                },
+                resolved_manifest.loader_version.clone(),
+                cfg.default_memory_mb,
+                target_engine,
+                resolved_manifest
+                    .horizon_channel
+                    .clone()
+                    .or_else(|| {
+                        if target_engine == GameEngine::RustHorizon {
+                            Some("nightly".to_string())
+                        } else {
+                            None
+                        }
+                    }),
+            );
+            let new_id = inst.id.clone();
+            cfg.instances.push(inst);
+            new_id
+        };
+        cfg.selected_instance_id = Some(inst_id.clone());
+        save_config(&cfg)?;
+        let inst = cfg
+            .instances
+            .iter()
+            .find(|i| i.id == inst_id)
+            .cloned()
+            .ok_or_else(|| "Не удалось выбрать сборку.".to_string())?;
+        let dir = instance_dir(&cfg.data_dir, &inst);
+        (dir, inst_id, cfg.clone())
+    };
+
+    let total_files = resolved_manifest.files.len();
+    let mut synced_files = 0usize;
+    let mut skipped_files = 0usize;
+    if total_files > 0 || !resolved_manifest.enabled_resourcepacks.is_empty() || resolved_manifest.horizon_mods_txt.is_some() {
+        let app_ev = app.clone();
+        let (dl, sk) = sync_host_files_to_instance(
+            &room_code,
+            &resolved_manifest,
+            &target_inst_dir,
+            move |fname, cur, tot| {
+                let _ = app_ev.emit(
+                    "launch-event",
+                    LaunchEventDto::Stage {
+                        stage: format!("Синхронизация с хостом ({cur}/{tot}): {fname}"),
+                    },
+                );
+            },
+        )
+        .await?;
+        synced_files = dl;
+        skipped_files = sk;
+    }
+
+    Ok(CoopPreparedInstanceDto {
+        config: next_cfg,
+        instance_id,
+        synced_files,
+        skipped_files,
+        total_files,
+        manifest: resolved_manifest,
+    })
+}
+
 #[tauri::command]
 async fn coop_start_join(
     state: State<'_, AppState>,
@@ -3164,9 +3379,45 @@ fn import_discovered_build(
     Ok(cfg.clone())
 }
 
+fn extract_initial_deep_link_from_args() -> Option<String> {
+    for arg in std::env::args().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.to_ascii_lowercase().starts_with("skyline://")
+            || crate::coop::extract_coop_ticket_code(trimmed).is_some()
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn register_skyline_uri_protocol() {
+    #[cfg(target_os = "windows")]
+    std::thread::spawn(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe.display().to_string();
+        let cmd_val = format!("\"{exe_str}\" \"%1\"");
+        let commands = [
+            vec!["add", r"HKCU\Software\Classes\skyline", "/ve", "/d", "URL:Skyline Launcher Protocol", "/f"],
+            vec!["add", r"HKCU\Software\Classes\skyline", "/v", "URL Protocol", "/d", "", "/f"],
+            vec!["add", r"HKCU\Software\Classes\skyline\shell\open\command", "/ve", "/d", &cmd_val, "/f"],
+        ];
+        for args in commands {
+            let _ = std::process::Command::new("reg.exe")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    });
+}
+
 fn main() {
+    register_skyline_uri_protocol();
+    let initial_deep_link = extract_initial_deep_link_from_args();
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.5.3")
+        .user_agent("skyline-launcher/0.5.4")
         .pool_max_idle_per_host(16)
         .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(8))
@@ -3186,6 +3437,7 @@ fn main() {
             java_cache: Arc::new(Mutex::new(None)),
             is_launching: Arc::new(AtomicBool::new(false)),
             active_games: Arc::new(AtomicUsize::new(0)),
+            pending_deep_link: Arc::new(Mutex::new(initial_deep_link)),
             coop: coop_mgr,
             server: server_mgr,
         })
@@ -3267,6 +3519,8 @@ fn main() {
             coop_get_state,
             coop_probe_ports,
             coop_decode_ticket,
+            coop_fetch_host_manifest,
+            coop_prepare_host_instance,
             coop_start_host,
             coop_stop_host,
             coop_start_join,

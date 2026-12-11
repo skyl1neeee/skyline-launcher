@@ -15,7 +15,9 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  CoopPreparedInstanceDto,
   CoopStateDto,
+  CoopSyncManifest,
   CoopTicket,
   CustomServerCommand,
   GameEngine,
@@ -34,9 +36,14 @@ interface PlayTogetherPageProps {
   mcVersions: McVersionEntry[];
   activeInstance: Instance | null;
   isLaunching: boolean;
+  initialJoinTarget?: string | null;
   onCoopChange: (state: CoopStateDto) => void;
   onServerChange: (state: LocalServerStatus) => void;
   onLaunchToServer: (addr: string, instanceId?: string) => Promise<void>;
+  onPrepareHostInstance: (
+    roomCode: string,
+    manifest?: CoopSyncManifest | null
+  ) => Promise<CoopPreparedInstanceDto>;
   onQuickCreateInstance: (
     mcVersion: string,
     engine: GameEngine,
@@ -57,10 +64,20 @@ const POPULAR_VERSIONS = [
 ];
 
 function extractTicketCandidate(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("SKY-")) return trimmed;
-  const match = trimmed.match(/SKY-[A-Za-z0-9\-_]+/);
-  return match ? match[0] : "";
+  let decoded = raw;
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(raw)) {
+      decoded = decodeURIComponent(raw);
+    }
+  } catch {
+    decoded = raw;
+  }
+  const compact = decoded.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+  const match = compact.match(/(?:SKY1|SKY)-[A-Za-z0-9\-_=+/]+/i);
+  if (!match) return "";
+  const val = match[0];
+  if (/^sky1-/i.test(val)) return "SKY1-" + val.slice(5);
+  return "SKY-" + val.slice(4);
 }
 
 export function PlayTogetherPage({
@@ -70,9 +87,11 @@ export function PlayTogetherPage({
   mcVersions,
   activeInstance,
   isLaunching,
+  initialJoinTarget,
   onCoopChange,
   onServerChange,
   onLaunchToServer,
+  onPrepareHostInstance,
   onQuickCreateInstance,
   onNotify,
 }: PlayTogetherPageProps) {
@@ -110,13 +129,22 @@ export function PlayTogetherPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Join by IP / Link state
-  const [joinTarget, setJoinTarget] = useState("");
+  const [joinTarget, setJoinTarget] = useState(initialJoinTarget || "");
   const [decodedTicket, setDecodedTicket] = useState<CoopTicket | null>(null);
+  const [hostManifest, setHostManifest] = useState<CoopSyncManifest | null>(null);
+  const [manifestLoading, setManifestLoading] = useState(false);
+  const [autoSyncHostPack, setAutoSyncHostPack] = useState(true);
   const [joinInstanceId, setJoinInstanceId] = useState<string>(
     activeInstance?.id || instances[0]?.id || ""
   );
   const [joinBusy, setJoinBusy] = useState(false);
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
+
+  useEffect(() => {
+    if (initialJoinTarget && initialJoinTarget.trim()) {
+      setJoinTarget(initialJoinTarget.trim());
+    }
+  }, [initialJoinTarget]);
 
   const versionChoices = useMemo(() => {
     const releases = mcVersions
@@ -175,21 +203,53 @@ export function PlayTogetherPage({
     const candidate = extractTicketCandidate(joinTarget);
     if (!candidate) {
       setDecodedTicket(null);
+      setHostManifest(null);
+      setManifestLoading(false);
       return;
     }
     let alive = true;
     api
       .coopDecodeTicket(candidate)
       .then((t) => {
-        if (alive) setDecodedTicket(t);
+        if (!alive) return;
+        setDecodedTicket(t);
+        const matchInst = instances.find(
+          (i) =>
+            (!t.mc_version || i.mc_version === t.mc_version) &&
+            (!t.engine || i.engine === t.engine)
+        );
+        if (matchInst) {
+          setJoinInstanceId(matchInst.id);
+        }
+        if (t.pack_sync_ready) {
+          setManifestLoading(true);
+          api
+            .coopFetchHostManifest(candidate)
+            .then((m) => {
+              if (alive) setHostManifest(m);
+            })
+            .catch(() => {
+              if (alive) setHostManifest(null);
+            })
+            .finally(() => {
+              if (alive) setManifestLoading(false);
+            });
+        } else {
+          setHostManifest(null);
+          setManifestLoading(false);
+        }
       })
       .catch(() => {
-        if (alive) setDecodedTicket(null);
+        if (alive) {
+          setDecodedTicket(null);
+          setHostManifest(null);
+          setManifestLoading(false);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [joinTarget]);
+  }, [joinTarget, instances]);
 
   const copyText = async (key: string, value: string, label: string) => {
     try {
@@ -262,7 +322,8 @@ export function PlayTogetherPage({
         tryUpnp,
         activeInstance?.mc_version ?? null,
         activeInstance?.engine ?? null,
-        activeInstance?.loader ?? null
+        activeInstance?.loader ?? null,
+        activeInstance?.id ?? null
       );
       onCoopChange({ ...coopState, host });
       onNotify("Хостинг мира запущен! Статус «Хостит игру» отправлен друзьям.");
@@ -293,24 +354,38 @@ export function PlayTogetherPage({
       onNotify("Вставьте ссылку/код комнаты или прямой IP сервера", true);
       return;
     }
-    const instId = selectedJoinInstance?.id;
-    if (!instId) {
-      onNotify("Сначала создайте хотя бы одну сборку Minecraft во вкладке «Сборки»", true);
-      return;
-    }
 
     setJoinBusy(true);
     try {
       const ticketCode = extractTicketCandidate(raw);
       if (ticketCode) {
+        let targetInstId = selectedJoinInstance?.id;
+        if (autoSyncHostPack || !targetInstId) {
+          onNotify("Синхронизация сборки, модов и ресурс-паков хоста...");
+          const prep = await onPrepareHostInstance(ticketCode, hostManifest);
+          targetInstId = prep.instance_id;
+          setJoinInstanceId(prep.instance_id);
+          if (prep.synced_files > 0) {
+            onNotify(`Синхронизировано файлов с хостом: ${prep.synced_files}`);
+          }
+        }
+        if (!targetInstId) {
+          onNotify("Сначала создайте хотя бы одну сборку Minecraft во вкладке «Сборки»", true);
+          return;
+        }
         const j = await api.coopStartJoin(ticketCode, 25566);
         onCoopChange({ ...coopState, join: j });
         onNotify(`Подключено к комнате ${j.host_nick}! Запуск игры...`);
         await onLaunchToServer(
           j.local_connect_addr || "127.0.0.1:25566",
-          instId
+          targetInstId
         );
       } else {
+        const instId = selectedJoinInstance?.id;
+        if (!instId) {
+          onNotify("Сначала создайте хотя бы одну сборку Minecraft во вкладке «Сборки»", true);
+          return;
+        }
         const cleanAddr = raw
           .replace(/^minecraft:\/\//i, "")
           .replace(/^https?:\/\//i, "")
@@ -710,8 +785,18 @@ export function PlayTogetherPage({
               </div>
 
               {coopState.host.room_code && (
-                <div>
-                  <div style={fieldLabel}>Ссылка-приглашение (SKY-код)</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {coopState.host.instance_name && (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      Сборка для друзей:{" "}
+                      <strong style={{ color: "#F1F5F9" }}>
+                        {coopState.host.instance_name}
+                      </strong>{" "}
+                      · Модов: {coopState.host.mods_count ?? 0} · Ресурс-паков:{" "}
+                      {coopState.host.packs_count ?? 0}
+                    </div>
+                  )}
+                  <div style={fieldLabel}>Ссылка-приглашение (SKY1-код или skyline://)</div>
                   <div style={{ display: "flex", gap: 8 }}>
                     <input
                       readOnly
@@ -725,8 +810,25 @@ export function PlayTogetherPage({
                       onClick={() =>
                         copyText("room", coopState.host.room_code || "", "Код комнаты")
                       }
+                      title="Скопировать код SKY1-..."
                     >
                       {copiedKey === "room" ? <Check size={14} /> : <Copy size={14} />}
+                      Код
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn"
+                      onClick={() =>
+                        copyText(
+                          "link",
+                          `skyline://join/${coopState.host.room_code || ""}`,
+                          "Ссылка skyline://"
+                        )
+                      }
+                      title="Скопировать прямую ссылку skyline://join/..."
+                    >
+                      {copiedKey === "link" ? <Check size={14} /> : <Copy size={14} />}
+                      Ссылка
                     </button>
                   </div>
                 </div>
@@ -839,15 +941,58 @@ export function PlayTogetherPage({
                   background: "rgba(var(--accent-rgb), 0.08)",
                   border: "1px solid rgba(var(--accent-rgb), 0.25)",
                   fontSize: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
                 }}
               >
                 <div style={{ fontWeight: 700, color: "#F1F5F9" }}>
                   Комната друга {decodedTicket.host_nick}: «{decodedTicket.room_name}»
                 </div>
-                <div style={{ color: "var(--text-secondary)", marginTop: 2 }}>
-                  Версия: {decodedTicket.mc_version || "любая"} · Движок:{" "}
-                  {decodedTicket.engine === "RustHorizon" ? "Horizon Rust" : decodedTicket.loader || "Java"}
+                <div style={{ color: "var(--text-secondary)" }}>
+                  Сборка: {hostManifest?.instance_name || decodedTicket.instance_name || "По умолчанию"} ·
+                  Версия: {hostManifest?.mc_version || decodedTicket.mc_version || "любая"} · Движок:{" "}
+                  {(hostManifest?.engine || decodedTicket.engine) === "RustHorizon"
+                    ? "Horizon Rust"
+                    : hostManifest?.loader || decodedTicket.loader || "Java"}
                 </div>
+                {manifestLoading ? (
+                  <div style={{ color: "var(--accent)", fontSize: 11.5 }}>
+                    Загружаем список модов и ресурс-паков хоста...
+                  </div>
+                ) : hostManifest ? (
+                  <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                    Модов: {hostManifest.files.filter((f) => f.kind === "mod").length} · Ресурс-паков:{" "}
+                    {hostManifest.files.filter((f) => f.kind === "resourcepack").length} · Шейдеров:{" "}
+                    {hostManifest.files.filter((f) => f.kind === "shaderpack").length}
+                    {hostManifest.files.length > 0 && (
+                      <div style={{ marginTop: 3, color: "#CBD5E1" }}>
+                        Файлы:{" "}
+                        {hostManifest.files
+                          .slice(0, 5)
+                          .map((f) => f.file_name)
+                          .join(", ")}
+                        {hostManifest.files.length > 5
+                          ? ` + ещё ${hostManifest.files.length - 5}`
+                          : ""}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  (decodedTicket.mods_count !== undefined || decodedTicket.packs_count !== undefined) && (
+                    <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                      Модов: {decodedTicket.mods_count ?? 0} · Ресурс-паков: {decodedTicket.packs_count ?? 0}
+                    </div>
+                  )
+                )}
+                <label style={checkStyle}>
+                  <input
+                    type="checkbox"
+                    checked={autoSyncHostPack}
+                    onChange={(e) => setAutoSyncHostPack(e.target.checked)}
+                  />
+                  Автоматически установить сборку хоста (включая моды и ресурс-паки)
+                </label>
               </div>
             )}
 

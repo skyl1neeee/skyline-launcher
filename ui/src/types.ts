@@ -241,6 +241,41 @@ export interface CoopTicket {
   mc_version?: string | null;
   engine?: string | null;
   loader?: string | null;
+  instance_name?: string | null;
+  loader_version?: string | null;
+  horizon_channel?: string | null;
+  mods_count?: number | null;
+  packs_count?: number | null;
+  pack_sync_ready?: boolean | null;
+}
+
+export interface CoopSyncFileEntry {
+  rel_path: string;
+  kind: string;
+  file_name: string;
+  size: number;
+  sha256: string;
+}
+
+export interface CoopSyncManifest {
+  instance_name: string;
+  engine: string;
+  mc_version: string;
+  loader: string;
+  loader_version?: string | null;
+  horizon_channel?: string | null;
+  files: CoopSyncFileEntry[];
+  enabled_resourcepacks: string[];
+  horizon_mods_txt?: string | null;
+}
+
+export interface CoopPreparedInstanceDto {
+  config: LauncherConfig;
+  instance_id: string;
+  synced_files: number;
+  skipped_files: number;
+  total_files: number;
+  manifest: CoopSyncManifest;
 }
 
 export interface CoopHostStatus {
@@ -255,6 +290,11 @@ export interface CoopHostStatus {
   mc_version?: string | null;
   engine?: string | null;
   loader?: string | null;
+  instance_name?: string | null;
+  loader_version?: string | null;
+  horizon_channel?: string | null;
+  mods_count?: number | null;
+  packs_count?: number | null;
 }
 
 export interface CoopJoinStatus {
@@ -267,6 +307,11 @@ export interface CoopJoinStatus {
   mc_version?: string | null;
   engine?: string | null;
   loader?: string | null;
+  instance_name?: string | null;
+  loader_version?: string | null;
+  horizon_channel?: string | null;
+  mods_count?: number | null;
+  packs_count?: number | null;
 }
 
 export interface CoopStateDto {
@@ -455,6 +500,7 @@ export interface InitialStateDto {
   is_launching: boolean;
   active_games?: number;
   initial_tab?: NavTab | null;
+  pending_deep_link?: string | null;
   custom_bg_data_url?: string | null;
   horizon_local_available: boolean;
   horizon_local_mc_version: string | null;
