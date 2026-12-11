@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' https://cdn.modrinth.com https://*.modrinth.com https://*.playhorizon.dev https://*.supabase.co https://textures.minecraft.net https://mc-heads.net https://minotar.net data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://*.supabase.co wss://*.supabase.co"
+      "csp": "default-src 'self'; img-src 'self' https://cdn.modrinth.com https://*.modrinth.com https://*.playhorizon.dev https://horizon-rust.github.io https://*.supabase.co https://textures.minecraft.net https://mc-heads.net https://minotar.net data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://*.supabase.co wss://*.supabase.co"
     }
   },
   "bundle": {

@@ -92,7 +92,9 @@ impl Default for HorizonExtrasSettings {
     }
 }
 
-pub const DEFAULT_HORIZON_MOD_INDEX: &str = "https://dl.playhorizon.dev/mods/index.json";
+pub const DEFAULT_HORIZON_MOD_INDEX: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
+const FALLBACK_HORIZON_MOD_INDEX: &str = "https://dl.playhorizon.dev/mods/index.json";
+const DEFAULT_HORIZON_ICONS_BASE: &str = "https://horizon-rust.github.io/horizon-mods/icons";
 const DEFAULT_HORIZON_MIRROR_BASE: &str = "https://dl.playhorizon.dev/mods";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1364,10 +1366,12 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
         .unwrap_or(DEFAULT_HORIZON_MIRROR_BASE)
         .trim_end_matches('/');
 
+    let is_projects_schema = v.get("projects").is_some();
     let mut out = Vec::new();
     let Some(arr) = v
-        .get("mods")
+        .get("projects")
         .and_then(|m| m.as_array())
+        .or_else(|| v.get("mods").and_then(|m| m.as_array()))
         .or_else(|| v.as_array())
     else {
         return out;
@@ -1388,22 +1392,35 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
             .and_then(|x| x.as_str())
             .unwrap_or("mod")
             .to_string();
-        let file_name = item
-            .get("file")
+        let latest_ver = item
+            .get("versions")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.first());
+
+        let file_name = latest_ver
+            .and_then(|lv| lv.pointer("/file/name"))
             .and_then(|x| x.as_str())
+            .or_else(|| item.get("file").and_then(|x| x.as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}.hmod", sanitize_slug(&id)));
 
-        let download_url = item
-            .get("url")
-            .or_else(|| item.get("download_url"))
+        let download_url = latest_ver
+            .and_then(|lv| lv.pointer("/file/url"))
             .and_then(|x| x.as_str())
+            .or_else(|| item.get("url").and_then(|x| x.as_str()))
+            .or_else(|| item.get("download_url").and_then(|x| x.as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{mirror_base}/files/{file_name}"));
+
+        let size_bytes = latest_ver
+            .and_then(|lv| lv.pointer("/file/size"))
+            .and_then(|x| x.as_u64())
+            .or_else(|| item.get("size").and_then(|x| x.as_u64()))
+            .unwrap_or(0);
 
         let author = item
             .get("authors")
@@ -1429,15 +1446,22 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
             .unwrap_or("")
             .to_string();
 
+        let api = latest_ver
+            .and_then(|lv| lv.get("api"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+
         let runtime = item
             .get("runtime")
             .and_then(|x| x.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| match kind.as_str() {
                 "native-mod" => "native".to_string(),
+                _ if api.starts_with("native-") => "native".to_string(),
                 "shader" | "shaderpack" => "shader".to_string(),
                 "resourcepack" => "resourcepack".to_string(),
                 "datapack" => "datapack".to_string(),
+                "mod" if size_bytes >= 500_000 => "wasm".to_string(),
                 _ => "content".to_string(),
             });
 
@@ -1473,7 +1497,13 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| Some(format!("{mirror_base}/pages/icons/{id}.png")));
+            .or_else(|| {
+                if is_projects_schema {
+                    Some(format!("{DEFAULT_HORIZON_ICONS_BASE}/{id}.png"))
+                } else {
+                    Some(format!("{mirror_base}/pages/icons/{id}.png"))
+                }
+            });
 
         out.push(HorizonRemoteMod {
             id: id.clone(),
@@ -1482,8 +1512,9 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
                 .and_then(|x| x.as_str())
                 .unwrap_or(&id)
                 .to_string(),
-            version: item
-                .get("version")
+            version: latest_ver
+                .and_then(|lv| lv.get("version"))
+                .or_else(|| item.get("version"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("1.0")
                 .to_string(),
@@ -1495,14 +1526,16 @@ pub fn parse_horizon_index_json(v: &serde_json::Value) -> Vec<HorizonRemoteMod> 
             categories,
             tags,
             file_name,
-            size_bytes: item.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
-            game_version: item
-                .get("game")
+            size_bytes,
+            game_version: latest_ver
+                .and_then(|lv| lv.get("game"))
+                .or_else(|| item.get("game"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("26.3")
                 .to_string(),
-            published: item
-                .get("published")
+            published: latest_ver
+                .and_then(|lv| lv.get("published"))
+                .or_else(|| item.get("published"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
@@ -1528,35 +1561,67 @@ fn horizon_index_cache(
 }
 
 pub async fn fetch_horizon_mod_index(client: &Client) -> Result<Vec<HorizonRemoteMod>, String> {
-    let index_url = std::env::var("HORIZON_MOD_INDEX")
-        .unwrap_or_else(|_| DEFAULT_HORIZON_MOD_INDEX.to_string());
+    let candidates: Vec<String> = match std::env::var("HORIZON_MOD_INDEX") {
+        Ok(env_url) if !env_url.trim().is_empty() => {
+            let trimmed = env_url.trim().to_string();
+            if trimmed == DEFAULT_HORIZON_MOD_INDEX {
+                vec![trimmed]
+            } else {
+                vec![trimmed, DEFAULT_HORIZON_MOD_INDEX.to_string()]
+            }
+        }
+        _ => vec![
+            DEFAULT_HORIZON_MOD_INDEX.to_string(),
+            FALLBACK_HORIZON_MOD_INDEX.to_string(),
+        ],
+    };
+
+    let primary_key = candidates.first().cloned().unwrap_or_default();
     {
         let guard = horizon_index_cache().lock().await;
         if let Some((fetched_at, cached_url, mods)) = guard.as_ref() {
-            if cached_url == &index_url && fetched_at.elapsed() < Duration::from_secs(300) {
+            if cached_url == &primary_key && fetched_at.elapsed() < Duration::from_secs(300) {
                 return Ok(mods.clone());
             }
         }
     }
-    let resp = client
-        .get(&index_url)
-        .timeout(std::time::Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось загрузить каталог Horizon: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Каталог Horizon вернул HTTP {}", resp.status()));
-    }
-    let v: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора индекса модов Horizon: {e}"))?;
-    let parsed = parse_horizon_index_json(&v);
-    {
+
+    let mut last_err = String::from("Каталог Horizon недоступен");
+    for index_url in &candidates {
+        let resp = match client
+            .get(index_url)
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Не удалось загрузить каталог Horizon: {e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = format!("Каталог Horizon вернул HTTP {}", resp.status());
+            continue;
+        }
+        let v: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("Ошибка разбора индекса модов Horizon: {e}");
+                continue;
+            }
+        };
+        let parsed = parse_horizon_index_json(&v);
+        if parsed.is_empty() {
+            last_err = "Каталог Horizon вернул пустой список модов".to_string();
+            continue;
+        }
         let mut guard = horizon_index_cache().lock().await;
-        *guard = Some((Instant::now(), index_url, parsed.clone()));
+        *guard = Some((Instant::now(), primary_key, parsed.clone()));
+        return Ok(parsed);
     }
-    Ok(parsed)
+
+    Err(last_err)
 }
 
 pub async fn get_horizon_mods_state(
@@ -2578,6 +2643,77 @@ mod tests {
         assert_eq!(loaded.minimap_shape, "round");
         assert_eq!(loaded.zoom_level, 8);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_new_horizon_projects_index_schema() {
+        let sample = serde_json::json!({
+            "schema": 1,
+            "generated": "2026-12-11T16:31:25Z",
+            "projects": [
+                {
+                    "id": "zoom",
+                    "kind": "mod",
+                    "name": "Zoom",
+                    "summary": "Hold a key to zoom in",
+                    "authors": ["Horizon"],
+                    "icon": "https://horizon-rust.github.io/horizon-mods/icons/zoom.png?v=466b2a902e43",
+                    "versions": [
+                        {
+                            "version": "3.0.3",
+                            "published": "2026-11-19",
+                            "api": "0.2",
+                            "game": "26.3",
+                            "file": {
+                                "name": "zoom-3.0.3.hmod",
+                                "url": "https://github.com/horizon-rust/horizon-mods/releases/download/zoom-3.0.3/zoom-3.0.3.hmod",
+                                "size": 2880581
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": "accel_torch",
+                    "kind": "native-mod",
+                    "name": "Accel Torch",
+                    "summary": "Accelerating torches",
+                    "authors": ["Author"],
+                    "versions": [
+                        {
+                            "version": "0.2.1",
+                            "published": "2026-11-23",
+                            "api": "native-1/0a875da9",
+                            "game": "26.3",
+                            "file": {
+                                "name": "accel_torch.hmod",
+                                "url": "https://github.com/horizon-rust/horizon-mods/releases/download/accel_torch-0.2.1/accel_torch.hmod",
+                                "size": 43201
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let parsed = parse_horizon_index_json(&sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "zoom");
+        assert!(!parsed[0].requires_sdk);
+        assert_eq!(parsed[0].runtime, "wasm");
+        assert_eq!(parsed[0].version, "3.0.3");
+        assert_eq!(parsed[0].file_name, "zoom-3.0.3.hmod");
+        assert_eq!(parsed[0].size_bytes, 2880581);
+        assert_eq!(
+            parsed[0].icon_url.as_deref(),
+            Some("https://horizon-rust.github.io/horizon-mods/icons/zoom.png?v=466b2a902e43")
+        );
+        assert_eq!(parsed[1].id, "accel_torch");
+        assert!(parsed[1].requires_sdk);
+        assert_eq!(parsed[1].runtime, "native");
+        assert_eq!(
+            parsed[1].icon_url.as_deref(),
+            Some("https://horizon-rust.github.io/horizon-mods/icons/accel_torch.png")
+        );
     }
 
     #[test]
