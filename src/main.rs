@@ -50,7 +50,7 @@ use config::{
     save_config,
 };
 use coop::{
-    build_coop_sync_manifest, decode_coop_ticket, fetch_host_sync_manifest,
+    decode_coop_ticket, fetch_host_sync_manifest,
     probe_local_minecraft_ports, sync_host_files_to_instance, CoopHostStatus, CoopJoinStatus,
     CoopManager, CoopStateDto, CoopSyncManifest, CoopTicket,
 };
@@ -2897,10 +2897,13 @@ async fn coop_start_host(
             .config
             .lock()
             .map_err(|_| "Ошибка блокировки".to_string())?;
-        let nick = cfg
+        let selected_acc = cfg
             .selected_account_id
             .as_ref()
             .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id))
+            .cloned();
+        let nick = selected_acc
+            .as_ref()
             .map(|a| account_cloud_tag(a))
             .unwrap_or_else(|| "SkylinePlayer".to_string());
         let target_inst = instance_id
@@ -2913,7 +2916,21 @@ async fn coop_start_host(
             });
         let sync = target_inst.map(|inst| {
             let dir = instance_dir(&cfg.data_dir, inst);
-            (build_coop_sync_manifest(inst, &dir), dir)
+            let host_mc_username = selected_acc.as_ref().map(|a| a.username.clone());
+            let host_skin_png = selected_acc
+                .as_ref()
+                .and_then(|a| a.skin_path.as_deref())
+                .and_then(|p| std::fs::read(p).ok())
+                .or_else(|| std::fs::read(dir.join("skin.png")).ok());
+            (
+                crate::coop::build_coop_sync_manifest_with_skin(
+                    inst,
+                    &dir,
+                    host_mc_username,
+                    host_skin_png.as_deref(),
+                ),
+                dir,
+            )
         });
         (nick, sync)
     };
@@ -3192,6 +3209,8 @@ async fn coop_prepare_host_instance(
                 files: Vec::new(),
                 enabled_resourcepacks: Vec::new(),
                 horizon_mods_txt: None,
+                host_mc_username: None,
+                host_skin_b64: None,
             },
         },
     };
@@ -3287,6 +3306,33 @@ async fn coop_prepare_host_instance(
         skipped_files = sk;
     }
 
+    if let (Some(host_name), Some(b64)) = (
+        resolved_manifest.host_mc_username.as_deref(),
+        resolved_manifest.host_skin_b64.as_deref(),
+    ) {
+        use base64::Engine;
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            let _ = crate::skins::save_peer_skin(&next_cfg.data_dir, host_name, &bytes);
+        }
+    }
+    if let Some(acc) = next_cfg
+        .selected_account_id
+        .as_ref()
+        .and_then(|id| next_cfg.accounts.iter().find(|a| &a.id == id))
+    {
+        if let Some(local_png) = acc
+            .skin_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+        {
+            let rc = room_code.clone();
+            let uname = acc.username.clone();
+            tokio::spawn(async move {
+                let _ = crate::coop::push_local_skin_to_host(&rc, &uname, &local_png).await;
+            });
+        }
+    }
+
     Ok(CoopPreparedInstanceDto {
         config: next_cfg,
         instance_id,
@@ -3303,7 +3349,32 @@ async fn coop_start_join(
     room_code: String,
     local_port: Option<u16>,
 ) -> Result<CoopJoinStatus, String> {
-    state.coop.start_join(&room_code, local_port).await
+    let status = state.coop.start_join(&room_code, local_port).await?;
+    let (data_dir, local_username, local_skin_png) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Ошибка блокировки".to_string())?;
+        let acc = cfg
+            .selected_account_id
+            .as_ref()
+            .and_then(|id| cfg.accounts.iter().find(|a| &a.id == id));
+        let uname = acc.map(|a| a.username.clone());
+        let png = acc
+            .and_then(|a| a.skin_path.as_deref())
+            .and_then(|p| std::fs::read(p).ok());
+        (cfg.data_dir.clone(), uname, png)
+    };
+    tokio::spawn(async move {
+        crate::coop::exchange_skins_with_host(
+            &room_code,
+            &data_dir,
+            local_username.as_deref(),
+            local_skin_png.as_deref(),
+        )
+        .await;
+    });
+    Ok(status)
 }
 
 #[tauri::command]
@@ -3417,7 +3488,7 @@ fn main() {
     register_skyline_uri_protocol();
     let initial_deep_link = extract_initial_deep_link_from_args();
     let http = Client::builder()
-        .user_agent("skyline-launcher/0.5.4")
+        .user_agent("skyline-launcher/0.5.5")
         .pool_max_idle_per_host(16)
         .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(8))

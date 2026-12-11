@@ -74,6 +74,10 @@ pub struct CoopSyncManifest {
     pub enabled_resourcepacks: Vec<String>,
     #[serde(default)]
     pub horizon_mods_txt: Option<String>,
+    #[serde(default)]
+    pub host_mc_username: Option<String>,
+    #[serde(default)]
+    pub host_skin_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -972,6 +976,16 @@ pub fn build_coop_sync_manifest(
     inst: &crate::models::Instance,
     inst_dir: &Path,
 ) -> CoopSyncManifest {
+    build_coop_sync_manifest_with_skin(inst, inst_dir, None, None)
+}
+
+pub fn build_coop_sync_manifest_with_skin(
+    inst: &crate::models::Instance,
+    inst_dir: &Path,
+    host_mc_username: Option<String>,
+    host_skin_png: Option<&[u8]>,
+) -> CoopSyncManifest {
+    use base64::Engine;
     let mut files = Vec::new();
     let is_horizon = inst.engine == crate::models::GameEngine::RustHorizon;
     let mods_folder = if is_horizon { "horizon-mods" } else { "mods" };
@@ -1050,6 +1064,10 @@ pub fn build_coop_sync_manifest(
         None
     };
 
+    let host_skin_b64 = host_skin_png
+        .filter(|b| b.len() <= 2 * 1024 * 1024 && crate::skins::validate_skin_png(b).is_ok())
+        .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+
     CoopSyncManifest {
         instance_name: inst.name.clone(),
         engine: match inst.engine {
@@ -1063,6 +1081,8 @@ pub fn build_coop_sync_manifest(
         files,
         enabled_resourcepacks: parse_enabled_resourcepacks_from_options(inst_dir),
         horizon_mods_txt,
+        host_mc_username,
+        host_skin_b64,
     }
 }
 
@@ -1127,6 +1147,46 @@ async fn serve_sync_connection(
                 let _ = send.write_all(&[0u8]).await;
                 let _ = send.flush().await;
                 let _ = send.finish();
+            } else if let Some(peer_username) = req.strip_prefix("PUT_SKIN ") {
+                let peer_username = peer_username.trim();
+                let mut len_buf = [0u8; 4];
+                let mut ok = false;
+                if !peer_username.is_empty() && recv.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len > 0 && len <= 2 * 1024 * 1024 {
+                        let mut png_bytes = vec![0u8; len];
+                        if recv.read_exact(&mut png_bytes).await.is_ok()
+                            && crate::skins::validate_skin_png(&png_bytes).is_ok()
+                        {
+                            if let Some(data_dir) = dir.parent().and_then(|p| p.parent()) {
+                                if crate::skins::save_peer_skin(data_dir, peer_username, &png_bytes).is_ok() {
+                                    let peer_skins = crate::skins::load_cached_peer_skins(
+                                        data_dir,
+                                        man.host_mc_username.as_deref(),
+                                    );
+                                    let is_horizon = man.engine == "RustHorizon";
+                                    let local_skin = std::fs::read(dir.join("skin.png")).ok();
+                                    let host_name = man.host_mc_username.as_deref().unwrap_or("Host");
+                                    let _ = crate::skins::apply_skin_pack_to_instance_with_peers(
+                                        &dir,
+                                        local_skin.as_deref(),
+                                        "classic",
+                                        host_name,
+                                        "0000",
+                                        &man.mc_version,
+                                        is_horizon,
+                                        None,
+                                        &peer_skins,
+                                    );
+                                    ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = send.write_all(&[if ok { 1u8 } else { 0u8 }]).await;
+                let _ = send.flush().await;
+                let _ = send.finish();
             }
         });
     }
@@ -1185,6 +1245,65 @@ pub async fn fetch_host_sync_manifest(room_code: &str) -> Result<CoopSyncManifes
     .await;
     let _ = endpoint.close().await;
     res
+}
+
+pub async fn push_local_skin_to_host(
+    room_code: &str,
+    username: &str,
+    png_bytes: &[u8],
+) -> Result<(), String> {
+    crate::skins::validate_skin_png(png_bytes)?;
+    let (endpoint, conn) = connect_sync_endpoint(room_code).await?;
+    let res = async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("Ошибка отправки скина хосту: {e}"))?;
+        let header = format!("PUT_SKIN {}\n", username.trim());
+        send.write_all(header.as_bytes())
+            .await
+            .map_err(|e| format!("Ошибка заголовка скина: {e}"))?;
+        let len = (png_bytes.len() as u32).to_be_bytes();
+        send.write_all(&len)
+            .await
+            .map_err(|e| format!("Ошибка размера скина: {e}"))?;
+        send.write_all(png_bytes)
+            .await
+            .map_err(|e| format!("Ошибка передачи скина: {e}"))?;
+        let _ = send.flush().await;
+        let _ = send.finish();
+
+        let mut ack = [0u8; 1];
+        recv.read_exact(&mut ack)
+            .await
+            .map_err(|e| format!("Ошибка подтверждения скина: {e}"))?;
+        if ack[0] != 1 {
+            return Err("Хост отклонил передачу скина.".to_string());
+        }
+        Ok(())
+    }
+    .await;
+    let _ = endpoint.close().await;
+    res
+}
+
+pub async fn exchange_skins_with_host(
+    room_code: &str,
+    data_dir: &Path,
+    local_username: Option<&str>,
+    local_skin_png: Option<&[u8]>,
+) {
+    use base64::Engine;
+    if let Ok(manifest) = fetch_host_sync_manifest(room_code).await {
+        if let (Some(host_name), Some(b64)) = (&manifest.host_mc_username, &manifest.host_skin_b64) {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                let _ = crate::skins::save_peer_skin(data_dir, host_name, &bytes);
+            }
+        }
+    }
+    if let (Some(uname), Some(png)) = (local_username, local_skin_png) {
+        let _ = push_local_skin_to_host(room_code, uname, png).await;
+    }
 }
 
 pub async fn sync_host_files_to_instance<F>(

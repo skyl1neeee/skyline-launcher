@@ -48,6 +48,98 @@ pub fn skins_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("skins")
 }
 
+pub fn peer_skins_dir(data_dir: &Path) -> PathBuf {
+    skins_dir(data_dir).join("peers")
+}
+
+const DEFAULT_SKIN_SLOTS: [(&str, &str); 18] = [
+    ("slim", "alex"),
+    ("slim", "ari"),
+    ("slim", "efe"),
+    ("slim", "kai"),
+    ("slim", "makena"),
+    ("slim", "noor"),
+    ("slim", "steve"),
+    ("slim", "sunny"),
+    ("slim", "zuri"),
+    ("wide", "alex"),
+    ("wide", "ari"),
+    ("wide", "efe"),
+    ("wide", "kai"),
+    ("wide", "makena"),
+    ("wide", "noor"),
+    ("wide", "steve"),
+    ("wide", "sunny"),
+    ("wide", "zuri"),
+];
+
+pub fn default_skin_slot_for_uuid(uuid: u128) -> (&'static str, &'static str) {
+    let hilo = ((uuid >> 64) as u64) ^ (uuid as u64);
+    let hash = ((hilo >> 32) as i32) ^ (hilo as i32);
+    let idx = hash.rem_euclid(DEFAULT_SKIN_SLOTS.len() as i32) as usize;
+    DEFAULT_SKIN_SLOTS[idx]
+}
+
+pub fn offline_uuid_for_username(username: &str) -> u128 {
+    let mut bytes = md5::compute(format!("OfflinePlayer:{username}").as_bytes()).0;
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    u128::from_be_bytes(bytes)
+}
+
+pub fn default_skin_slot_for_username(username: &str) -> (&'static str, &'static str) {
+    default_skin_slot_for_uuid(offline_uuid_for_username(username))
+}
+
+pub fn save_peer_skin(data_dir: &Path, username: &str, png_bytes: &[u8]) -> Result<(), String> {
+    validate_skin_png(png_bytes)?;
+    let safe_name: String = username
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_name.is_empty() {
+        return Err("Пустое имя игрока для кэша скина.".to_string());
+    }
+    let dir = peer_skins_dir(data_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку кэша скинов {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.png", safe_name.to_ascii_lowercase()));
+    let _ = write_bytes_if_changed(&path, png_bytes)?;
+    Ok(())
+}
+
+pub fn load_cached_peer_skins(
+    data_dir: &Path,
+    exclude_username: Option<&str>,
+) -> HashMap<String, Vec<u8>> {
+    let mut map = HashMap::new();
+    let dir = peer_skins_dir(data_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return map;
+    };
+    let excluded = exclude_username.map(|u| u.trim().to_ascii_lowercase());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.to_ascii_lowercase();
+        if excluded.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if validate_skin_png(&bytes).is_ok() {
+                map.insert(key, bytes);
+            }
+        }
+    }
+    map
+}
+
 /// Encodes all existing local account skins into `data:image/png;base64,...` map for instant UI rendering.
 pub fn collect_skin_data_urls(accounts: &[Account]) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -663,7 +755,8 @@ pub async fn prepare_skin_for_launch(
 
     match skin_data {
         Some((bytes, variant)) => {
-            match apply_skin_pack_to_instance(
+            let peer_skins = load_cached_peer_skins(data_dir, Some(&account.username));
+            match apply_skin_pack_to_instance_with_peers(
                 inst_dir,
                 Some(&bytes),
                 &variant,
@@ -672,6 +765,7 @@ pub async fn prepare_skin_for_launch(
                 mc_version,
                 is_horizon,
                 horizon_res_path,
+                &peer_skins,
             ) {
                 Ok(()) => {
                     log(format!(
@@ -688,7 +782,8 @@ pub async fn prepare_skin_for_launch(
             }
         }
         None => {
-            let _ = apply_skin_pack_to_instance(
+            let peer_skins = load_cached_peer_skins(data_dir, Some(&account.username));
+            let _ = apply_skin_pack_to_instance_with_peers(
                 inst_dir,
                 None,
                 "classic",
@@ -697,6 +792,7 @@ pub async fn prepare_skin_for_launch(
                 mc_version,
                 is_horizon,
                 horizon_res_path,
+                &peer_skins,
             );
         }
     }
@@ -705,48 +801,88 @@ pub async fn prepare_skin_for_launch(
 pub fn apply_skin_pack_to_instance(
     inst_dir: &Path,
     skin_png: Option<&[u8]>,
+    variant: &str,
+    username: &str,
+    uuid: &str,
+    mc_version: &str,
+    is_horizon: bool,
+    horizon_res_path: Option<&Path>,
+) -> Result<(), String> {
+    let empty = HashMap::new();
+    apply_skin_pack_to_instance_with_peers(
+        inst_dir,
+        skin_png,
+        variant,
+        username,
+        uuid,
+        mc_version,
+        is_horizon,
+        horizon_res_path,
+        &empty,
+    )
+}
+
+pub fn apply_skin_pack_to_instance_with_peers(
+    inst_dir: &Path,
+    skin_png: Option<&[u8]>,
     _variant: &str,
     username: &str,
     _uuid: &str,
     mc_version: &str,
     is_horizon: bool,
     horizon_res_path: Option<&Path>,
+    peer_skins: &HashMap<String, Vec<u8>>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(inst_dir).map_err(|e| e.to_string())?;
     let rp_dir = inst_dir.join("resourcepacks");
     let pack_path = rp_dir.join(SKYLINE_SKIN_PACK_NAME);
     let options_path = inst_dir.join("options.txt");
 
-    if let Some(png_bytes) = skin_png {
-        std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
-        write_skin_resource_pack(&pack_path, png_bytes, mc_version)?;
-        update_options_resource_packs(&options_path, true, mc_version)?;
+    let mut slot_map: HashMap<(&'static str, &'static str), &[u8]> = HashMap::new();
+    for (peer_name, peer_bytes) in peer_skins {
+        if !peer_name.eq_ignore_ascii_case(username) {
+            slot_map.insert(default_skin_slot_for_username(peer_name), peer_bytes.as_slice());
+        }
+    }
 
-        if is_horizon {
-            // Keep horizon-player.txt strictly in `name:<username>` format expected by horizon-client.exe offline_name.rs
-            let _ = write_bytes_if_changed(
-                &inst_dir.join("horizon-player.txt"),
-                format!("name:{username}\n").as_bytes(),
-            );
-            if let Some(res_path) = horizon_res_path {
-                patch_horizon_player_textures(res_path, Some(png_bytes));
+    if is_horizon {
+        // Keep horizon-player.txt strictly in `name:<username>` format expected by horizon-client.exe offline_name.rs
+        let _ = write_bytes_if_changed(
+            &inst_dir.join("horizon-player.txt"),
+            format!("name:{username}\n").as_bytes(),
+        );
+        if let Some(png_bytes) = skin_png {
+            let _ = write_bytes_if_changed(&inst_dir.join("skin.png"), png_bytes);
+        } else {
+            let _ = std::fs::remove_file(inst_dir.join("skin.png"));
+        }
+        // Always restore clean base textures so remote players don't all wear the local player's skin.
+        if let Some(res_path) = horizon_res_path {
+            patch_horizon_player_textures(res_path, None);
+        }
+        if !slot_map.is_empty() {
+            std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
+            write_skin_resource_pack_mapped(&pack_path, &slot_map, None, mc_version)?;
+            update_options_resource_packs(&options_path, true, mc_version)?;
+        } else {
+            if pack_path.exists() {
+                let _ = std::fs::remove_file(&pack_path);
             }
+            update_options_resource_packs(&options_path, false, mc_version)?;
         }
     } else {
-        if pack_path.exists() {
-            let _ = std::fs::remove_file(&pack_path);
+        if let Some(png_bytes) = skin_png {
+            slot_map.insert(default_skin_slot_for_username(username), png_bytes);
         }
-        update_options_resource_packs(&options_path, false, mc_version)?;
-
-        if is_horizon {
-            let _ = std::fs::remove_file(inst_dir.join("skin.png"));
-            let _ = write_bytes_if_changed(
-                &inst_dir.join("horizon-player.txt"),
-                format!("name:{username}\n").as_bytes(),
-            );
-            if let Some(res_path) = horizon_res_path {
-                patch_horizon_player_textures(res_path, None);
+        if !slot_map.is_empty() {
+            std::fs::create_dir_all(&rp_dir).map_err(|e| e.to_string())?;
+            write_skin_resource_pack_mapped(&pack_path, &slot_map, skin_png, mc_version)?;
+            update_options_resource_packs(&options_path, true, mc_version)?;
+        } else {
+            if pack_path.exists() {
+                let _ = std::fs::remove_file(&pack_path);
             }
+            update_options_resource_packs(&options_path, false, mc_version)?;
         }
     }
 
@@ -814,9 +950,10 @@ fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
-fn write_skin_resource_pack(
+fn write_skin_resource_pack_mapped(
     pack_path: &Path,
-    png_bytes: &[u8],
+    slot_map: &HashMap<(&'static str, &'static str), &[u8]>,
+    legacy_png: Option<&[u8]>,
     mc_version: &str,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(64 * 1024);
@@ -834,7 +971,7 @@ fn write_skin_resource_pack(
     "supported_formats": [1, 999],
     "min_format": 1,
     "max_format": 999,
-    "description": "Skyline Launcher Custom Player Skin"
+    "description": "Skyline Launcher Custom Player Skins"
   }}
 }}"#
         );
@@ -842,23 +979,21 @@ fn write_skin_resource_pack(
             .map_err(|e| e.to_string())?;
         zip.write_all(mcmeta.as_bytes()).map_err(|e| e.to_string())?;
 
-        // Modern Minecraft (1.19.3+ and Horizon 26.3): all 9 default skins in both wide and slim folders
-        for folder in ["wide", "slim"] {
-            for name in DEFAULT_SKIN_NAMES {
-                let entry = format!("assets/minecraft/textures/entity/player/{folder}/{name}.png");
-                zip.start_file(entry, opts).map_err(|e| e.to_string())?;
-                zip.write_all(png_bytes).map_err(|e| e.to_string())?;
-            }
+        for ((folder, name), png_bytes) in slot_map {
+            let entry = format!("assets/minecraft/textures/entity/player/{folder}/{name}.png");
+            zip.start_file(entry, opts).map_err(|e| e.to_string())?;
+            zip.write_all(png_bytes).map_err(|e| e.to_string())?;
         }
 
-        // Legacy Minecraft (1.6 – 1.19.2)
-        for legacy in [
-            "assets/minecraft/textures/entity/steve.png",
-            "assets/minecraft/textures/entity/alex.png",
-            "mob/char.png",
-        ] {
-            zip.start_file(legacy, opts).map_err(|e| e.to_string())?;
-            zip.write_all(png_bytes).map_err(|e| e.to_string())?;
+        if let Some(png_bytes) = legacy_png {
+            for legacy in [
+                "assets/minecraft/textures/entity/steve.png",
+                "assets/minecraft/textures/entity/alex.png",
+                "mob/char.png",
+            ] {
+                zip.start_file(legacy, opts).map_err(|e| e.to_string())?;
+                zip.write_all(png_bytes).map_err(|e| e.to_string())?;
+            }
         }
 
         zip.finish().map_err(|e| e.to_string())?;
@@ -1065,30 +1200,111 @@ mod tests {
         assert_eq!(std::fs::metadata(&pack_file).unwrap().modified().unwrap(), m1_pack);
         assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts_java);
 
-        // Horizon Rust: writes idempotent skyline-skin.zip, enables it in options.txt, and patches prepared textures
+        // Horizon Rust (without peer skins): writes skin.png, keeps skyline-skin.zip absent, keeps base textures clean
         apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
-        assert!(pack_file.is_file());
+        assert!(!pack_file.exists());
+        assert_eq!(std::fs::read(tmp.join("skin.png")).unwrap(), png);
         assert_eq!(std::fs::read_to_string(tmp.join("horizon-player.txt")).unwrap(), "name:AlexTest\n");
-        assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), png);
-        let opts = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
-        assert!(opts.contains(SKYLINE_SKIN_PACK_ENTRY));
+        assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), b"orig-steve");
 
-        let m1_steve = std::fs::metadata(wide_dir.join("steve.png")).unwrap().modified().unwrap();
-        let m1_pack_hz = std::fs::metadata(&pack_file).unwrap().modified().unwrap();
+        let m1_skin = std::fs::metadata(tmp.join("skin.png")).unwrap().modified().unwrap();
         let m1_opts = std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(25));
         apply_skin_pack_to_instance(&tmp, Some(&png), "slim", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
-        assert_eq!(std::fs::metadata(wide_dir.join("steve.png")).unwrap().modified().unwrap(), m1_steve);
-        assert_eq!(std::fs::metadata(&pack_file).unwrap().modified().unwrap(), m1_pack_hz);
+        assert_eq!(std::fs::metadata(tmp.join("skin.png")).unwrap().modified().unwrap(), m1_skin);
         assert_eq!(std::fs::metadata(tmp.join("options.txt")).unwrap().modified().unwrap(), m1_opts);
 
         apply_skin_pack_to_instance(&tmp, None, "classic", "AlexTest", "0000", "26.3", true, Some(&res)).unwrap();
         assert!(!pack_file.exists());
+        assert!(!tmp.join("skin.png").exists());
         assert_eq!(std::fs::read(wide_dir.join("steve.png")).unwrap(), b"orig-steve");
         let opts_after = std::fs::read_to_string(tmp.join("options.txt")).unwrap();
         assert!(!opts_after.contains(SKYLINE_SKIN_PACK_ENTRY));
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&res);
+    }
+
+    #[test]
+    fn default_skin_slot_matches_horizon_formula() {
+        // Negative hash case (rem_euclid vs %)
+        let neg_uuid: u128 = 0x8000_0000_0000_0001_0000_0000_0000_0000;
+        let hilo = ((neg_uuid >> 64) as u64) ^ (neg_uuid as u64);
+        let hash = ((hilo >> 32) as i32) ^ (hilo as i32);
+        assert!(hash < 0);
+        let expected_idx = hash.rem_euclid(18) as usize;
+        assert_eq!(default_skin_slot_for_uuid(neg_uuid), DEFAULT_SKIN_SLOTS[expected_idx]);
+
+        // Deterministic username mapping
+        assert_eq!(
+            default_skin_slot_for_username("Steve"),
+            default_skin_slot_for_username("Steve")
+        );
+        assert_eq!(
+            default_skin_slot_for_username("Alex"),
+            default_skin_slot_for_username("Alex")
+        );
+    }
+
+    #[test]
+    fn horizon_skin_pack_only_maps_peer_slots() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyline_peer_skin_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let local_png = minimal_64x64_png();
+        let mut peer_png = minimal_64x64_png();
+        peer_png.push(0); // distinct bytes
+
+        let mut peers = HashMap::new();
+        peers.insert("FriendOne".to_string(), peer_png.clone());
+
+        apply_skin_pack_to_instance_with_peers(
+            &tmp,
+            Some(&local_png),
+            "classic",
+            "HostPlayer",
+            "0000",
+            "26.3",
+            true,
+            None,
+            &peers,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(tmp.join("skin.png")).unwrap(), local_png);
+        let pack_file = tmp.join("resourcepacks").join(SKYLINE_SKIN_PACK_NAME);
+        assert!(pack_file.is_file());
+
+        let (folder, name) = default_skin_slot_for_username("FriendOne");
+        let expected_entry = format!("assets/minecraft/textures/entity/player/{folder}/{name}.png");
+        let f = std::fs::File::open(&pack_file).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        assert_eq!(archive.len(), 2); // pack.mcmeta + 1 peer slot
+        assert!(archive.by_name("pack.mcmeta").is_ok());
+        assert!(archive.by_name(&expected_entry).is_ok());
+
+        // Calling again with empty peers removes skyline-skin.zip
+        let empty_peers = HashMap::new();
+        apply_skin_pack_to_instance_with_peers(
+            &tmp,
+            Some(&local_png),
+            "classic",
+            "HostPlayer",
+            "0000",
+            "26.3",
+            true,
+            None,
+            &empty_peers,
+        )
+        .unwrap();
+        assert!(!pack_file.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -549,7 +549,7 @@ pub async fn download_and_prepare_horizon(
                 let req_client = if use_http1 {
                     match Client::builder()
                         .http1_only()
-                        .user_agent("skyline-launcher/0.5.4")
+                        .user_agent("skyline-launcher/0.5.5")
                         .connect_timeout(Duration::from_secs(12))
                         .build()
                     {
@@ -2443,6 +2443,13 @@ pub async fn launch_horizon_instance(
         let args_run = args.clone();
         let started_flag = started_sent.clone();
 
+        let skin_model = account
+            .skin_variant
+            .as_deref()
+            .map(crate::skins::normalize_skin_variant)
+            .unwrap_or("classic")
+            .to_string();
+
         let (status, tail, reached_first_frame, stalled_in_startup) =
             tokio::task::spawn_blocking(
                 move || -> Result<(std::process::ExitStatus, String, bool, bool), String> {
@@ -2453,6 +2460,12 @@ pub async fn launch_horizon_instance(
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
+
+                    let local_skin = inst_clone.join("skin.png");
+                    if local_skin.is_file() {
+                        cmd.env("HORIZON_OFFLINE_SKIN", &local_skin)
+                            .env("HORIZON_OFFLINE_SKIN_MODEL", &skin_model);
+                    }
 
                     #[cfg(target_os = "windows")]
                     cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);

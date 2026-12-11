@@ -658,6 +658,50 @@ fn remove_cached_avatar_files(dir: &Path, account_id: &str) {
     }
 }
 
+/// Best-effort upload of a Minecraft skin PNG to Supabase Storage under `avatars/<user_id>/mc-skin-<username>.png`.
+pub async fn upload_skin_to_supabase_best_effort(
+    client: &Client,
+    data_dir: &Path,
+    mc_username: &str,
+    png_bytes: &[u8],
+) {
+    let session_path = data_dir.join("cloud_session.json");
+    let Ok(raw) = std::fs::read_to_string(&session_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(user_id) = val.get("user").and_then(|u| u.get("id")).and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(access_token) = val.get("access_token").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let safe_name: String = mc_username
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_name.is_empty() {
+        return;
+    }
+    let storage_url = format!(
+        "{SUPABASE_URL}/storage/v1/object/avatars/{user_id}/mc-skin-{safe_name}.png"
+    );
+    let _ = client
+        .post(&storage_url)
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("x-upsert", "true")
+        .header("Content-Type", "image/png")
+        .body(png_bytes.to_vec())
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await;
+}
+
 async fn upload_avatar_to_supabase(
     client: &Client,
     user_id: &str,
